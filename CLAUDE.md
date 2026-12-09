@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-MS_DB is a personal toy database engine written from scratch in Go (module `github.com/MinseongKim-dev/ms_db`, Go 1.22), following a 5-phase roadmap equivalent to CMU 15-445 BusTub. Implemented so far (Phase 1): `storage.DiskManager`, `storage.SlottedPage`, and `storage.BTree` (B+Tree over int64 keys → RID, with delete rebalancing). Everything else in the design below comes from the project PRD/TRD and describes the target, not existing code; `execution/` and `transaction/` hold only READMEs, and `main.go` is empty.
+MS_DB is a personal toy database engine written from scratch in Go (module `github.com/MinseongKim-dev/ms_db`, Go 1.22), following a 5-phase roadmap equivalent to CMU 15-445 BusTub. Implemented so far (Phase 1): `storage.DiskManager`, `storage.SlottedPage`, `storage.BufferPool` (LRU, pin/unpin), and `storage.BTree` (B+Tree over int64 keys → RID, with delete rebalancing, on the buffer pool); plus `telemetry.Bus`, a non-blocking engine event bus, and Glass-Box Studio v0 (`studio/` Go server + `web/` React UI) that shows buffer-pool frames, B+Tree structure and events live. Everything else in the design below comes from the project PRD/TRD and describes the target, not existing code; `execution/` and `transaction/` hold only READMEs. The binary entry point is `cmd/msdb`.
 
 ## Commands
 
@@ -14,13 +14,16 @@ go vet ./...                            # lint
 go test ./...                           # all tests
 go test ./storage -run TestName -v      # single test
 go test -race ./...                     # required for txn/recovery/consensus work
+make studio                             # build web/ (pnpm) + embed it, run Studio on 127.0.0.1:7461
+make studio-dev                         # Vite dev server proxying /api to a running `bin/msdb --studio`
+make e2e                                # Playwright smoke tests for Studio (pre-installed chromium)
 ```
 
 `prototype/` holds Python sketches (e.g. `ra_iterator.py` for the relational-algebra iterator) used to explore ideas before writing Go; they are not part of the build.
 
 ## Architecture (target)
 
-Single Go binary with layered modules. Dependency direction is strictly **storage → txn/query → recovery → consensus**; never add a reverse import.
+Single Go binary with layered modules. Dependency direction is strictly **storage → txn/query → recovery → consensus**; never add a reverse import. `telemetry/` is a leaf package (imports nothing from the engine) that any module may import to emit events; hooks call `bus.Emit(...)` on an optional `*telemetry.Bus` that is nil or disabled by default.
 
 | Module | Current dir | Responsibility |
 | --- | --- | --- |
@@ -29,7 +32,7 @@ Single Go binary with layered modules. Dependency direction is strictly **storag
 | txn | `transaction/` | `sync.RWMutex`-based 2PL with wait-for-graph deadlock detection first, then **fully replaced** by MVCC (append-only tuple versions, `AS OF` snapshot queries). Never keep 2PL and MVCC side by side |
 | recovery | — | WALManager (log written before page modification), ARIES recovery (Analysis → Redo → Undo) |
 | consensus | — | Raft leader election + log replication across ≥3 processes (membership change / log compaction deferred); net/rpc or gRPC |
-| dashboard | — | Three.js + WebSocket visualization of engine events |
+| dashboard | `studio/` + `web/` | Glass-Box Studio: React UI embedded via `go:embed` (build tag `studioui`; without it a stub page), fed by SSE frames from `studio.Hub`. Reads engine state only through observer-free paths (`BufferPool.PeekPage`/`Snapshot`, `BTree.Snapshot`) |
 | wire (stretch) | `server/` | PostgreSQL wire-protocol emulation so a stock pgjdbc client (`jdbc:postgresql://localhost:5432/ms_db`) can talk to MS_DB. Top-most layer; see `server/README.md` for protocol scope and pgjdbc gotchas |
 
 ### Roadmap additions (from comparing with SWE3003 Assignment #3)

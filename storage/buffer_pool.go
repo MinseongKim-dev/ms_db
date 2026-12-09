@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"github.com/MinseongKim-dev/ms_db/telemetry"
 )
 
 var (
@@ -44,7 +46,8 @@ func (p *Page) Data() []byte { return p.data }
 // under one mutex. That serializes I/O but keeps a page from being read and
 // evicted at the same time.
 type BufferPool struct {
-	dm *DiskManager
+	dm  *DiskManager
+	tel *telemetry.Bus // optional; nil emits nothing
 
 	mu        sync.Mutex
 	frames    []*Page
@@ -74,6 +77,10 @@ func NewBufferPool(dm *DiskManager, size int) *BufferPool {
 	return bp
 }
 
+// SetTelemetry attaches an event bus (nil detaches). Call it before the pool
+// is used concurrently.
+func (bp *BufferPool) SetTelemetry(b *telemetry.Bus) { bp.tel = b }
+
 // FetchPage pins page id, reading it from disk if it is not resident.
 func (bp *BufferPool) FetchPage(id PageID) (*Page, error) {
 	bp.mu.Lock()
@@ -82,9 +89,11 @@ func (bp *BufferPool) FetchPage(id PageID) (*Page, error) {
 	if f, ok := bp.pageTable[id]; ok {
 		p := bp.frames[f]
 		bp.pin(f)
+		bp.tel.Emit(telemetry.BufferHit, uint32(id), 0)
 		return p, nil
 	}
 
+	bp.tel.Emit(telemetry.BufferMiss, uint32(id), 0)
 	f, err := bp.takeFrame()
 	if err != nil {
 		return nil, err
@@ -213,6 +222,7 @@ func (bp *BufferPool) takeFrame() (int, error) {
 	bp.lru.Remove(e)
 	delete(bp.lruElem, f)
 	delete(bp.pageTable, victim.id)
+	bp.tel.Emit(telemetry.BufferEvict, uint32(victim.id), 0)
 	victim.id = InvalidPageID
 	return f, nil
 }
@@ -226,5 +236,53 @@ func (bp *BufferPool) writeBack(p *Page) error {
 		return err
 	}
 	p.dirty = false
+	bp.tel.Emit(telemetry.BufferWriteBack, uint32(p.id), 0)
 	return nil
+}
+
+// FrameInfo describes one frame for observers such as the Studio.
+type FrameInfo struct {
+	Frame   int    `json:"frame"`
+	Page    PageID `json:"page"` // InvalidPageID when the frame is free
+	Pins    int    `json:"pins"`
+	Dirty   bool   `json:"dirty"`
+	LRURank int    `json:"lruRank"` // 0 = next eviction victim; -1 if pinned or free
+}
+
+// Size returns the number of frames.
+func (bp *BufferPool) Size() int { return len(bp.frames) }
+
+// Snapshot returns the state of every frame without changing any of it.
+func (bp *BufferPool) Snapshot() []FrameInfo {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	out := make([]FrameInfo, len(bp.frames))
+	for i, p := range bp.frames {
+		out[i] = FrameInfo{Frame: i, Page: p.id, Pins: p.pinCount, Dirty: p.dirty, LRURank: -1}
+	}
+	rank := 0
+	for e := bp.lru.Back(); e != nil; e = e.Prev() {
+		out[e.Value.(int)].LRURank = rank
+		rank++
+	}
+	return out
+}
+
+// PeekPage copies page id into buf (PageDataSize bytes) for an observer.
+// Unlike FetchPage it never pins, never reorders the LRU, never loads the
+// page into the pool and never emits telemetry, so looking at the engine
+// does not change what is being looked at. A resident page is copied from
+// its frame (it may be newer than the disk copy); otherwise it is read from
+// disk.
+func (bp *BufferPool) PeekPage(id PageID, buf []byte) error {
+	bp.mu.Lock()
+	defer bp.mu.Unlock()
+	if f, ok := bp.pageTable[id]; ok {
+		if len(buf) != PageDataSize {
+			return fmt.Errorf("%w: got %d", ErrInvalidPageSize, len(buf))
+		}
+		copy(buf, bp.frames[f].data)
+		return nil
+	}
+	return bp.dm.ReadPage(id, buf)
 }

@@ -1,0 +1,75 @@
+@import "tailwindcss";
+@import "pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css";
+@import "@xyflow/react/dist/style.css";
+@import "uplot/dist/uPlot.min.css";
+
+@font-face {
+  font-family: "Geist";
+  src: url("../node_modules/geist/dist/fonts/geist-sans/Geist-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("../node_modules/geist/dist/fonts/geist-mono/GeistMono-Variable.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+/*
+ * Design tokens (OKLCH). Surfaces follow a four-step ladder
+ * (canvas → panel → raised → overlay) separated by hairline borders rather
+ * than shadows. Colour carries meaning, never decoration:
+ *   cyan    data flow / buffer hit
+ *   emerald clean, healthy
+ *   violet  the engine changed its own structure (split, merge, root change)
+ *   amber   dirty page / write-back
+ *   coral   eviction, dropped events, warnings
+ */
+@theme {
+  --font-sans: "Geist", "Pretendard Variable", Pretendard, system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SFMono-Regular", monospace;
+
+  --color-canvas: oklch(0.145 0.012 262);
+  --color-panel: oklch(0.178 0.014 262);
+  --color-raised: oklch(0.215 0.016 262);
+  --color-overlay: oklch(0.255 0.018 262);
+  --color-hairline: oklch(0.29 0.018 262);
+  --color-hairline-strong: oklch(0.36 0.02 262);
+
+  --color-ink: oklch(0.94 0.008 262);
+  --color-ink-muted: oklch(0.72 0.014 262);
+  --color-ink-faint: oklch(0.55 0.016 262);
+
+  --color-flow: oklch(0.8 0.13 210);
+  --color-ok: oklch(0.74 0.15 162);
+  --color-intel: oklch(0.67 0.2 293);
+  --color-dirty: oklch(0.8 0.15 75);
+  --color-alert: oklch(0.68 0.19 15);
+}
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+/* React Flow: blend into the panel. */
+.react-flow { --xy-background-color: transparent; }
+.react-flow__attribution { display: none; }
+.react-flow__edge-path { stroke: var(--color-hairline-strong); }
+
+@keyframes flash-intel {
+  from { box-shadow: 0 0 0 2px var(--color-intel), 0 0 18px -2px var(--color-intel); }
+  to { box-shadow: 0 0 0 1px var(--color-hairline); }
+}
+.flash-intel { animation: flash-intel 900ms ease-out; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
