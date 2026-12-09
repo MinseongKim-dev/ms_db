@@ -36,6 +36,8 @@ test('screen matches engine state within a second of a workload', async ({ page 
   await expect(page.getByTestId('buffer-grid')).toHaveAttribute('data-frames', String(s.pool.length), within)
   await expect(page.getByTestId('event-log')).toContainText('split', within)
 
+  // Let the view settle (fit animation, no pulses) before the screenshot.
+  await page.waitForTimeout(1_500)
   await page.screenshot({ path: 'test-results/studio.png', fullPage: true })
 })
 
@@ -54,4 +56,14 @@ test('command palette runs a workload from the keyboard', async ({ page }) => {
   await page.getByPlaceholder('Run a workload…').fill('insert random 100')
   await page.keyboard.press('Enter')
   await expect(page.getByTestId('key-count')).toHaveText('100', { timeout: 3_000 })
+})
+
+test('no uncaught page errors while the engine churns', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  await page.getByText('Random churn').click()
+  await page.waitForTimeout(2_500)
+  await page.getByText('Random churn').click()
+  expect(errors).toEqual([])
+  await expect(page.getByTestId('zone-error')).toHaveCount(0)
 })

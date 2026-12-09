@@ -37,3 +37,4 @@ studio/dist/
 bin/
 web/test-results/
 web/playwright-report/
+web/*.tsbuildinfo

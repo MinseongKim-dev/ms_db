@@ -20,7 +20,11 @@ const KIND: Record<EventKind, { label: string; cls: string; detail: (page: numbe
  *  time-travel will live. */
 export function BottomDock({ log }: { log: LogEntry[] }) {
   const end = useRef<HTMLDivElement>(null)
-  useEffect(() => end.current?.scrollIntoView({ block: 'end' }), [log])
+  // Braces matter: in current Chromium scrollIntoView() returns a Promise,
+  // and an effect must return nothing or a cleanup function.
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: 'end' })
+  }, [log])
 
   return (
     <Tabs.Root defaultValue="events" className="flex h-56 shrink-0 flex-col border-t border-hairline bg-panel">

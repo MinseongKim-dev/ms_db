@@ -8,6 +8,7 @@ const COLORS = {
   raised: 'oklch(0.215 0.016 262)',
   hairline: 'oklch(0.29 0.018 262)',
   ink: 'oklch(0.94 0.008 262)',
+  pinned: 'oklch(0.88 0.01 262)',
   faint: 'oklch(0.55 0.016 262)',
   flow: 'oklch(0.8 0.13 210)',
   ok: 'oklch(0.74 0.15 162)',
@@ -20,7 +21,7 @@ const GAP = 6
 
 /**
  * Buffer pool frames on a canvas. Fill = page state (clean / dirty / free),
- * thick cyan border = pinned, coral ring = next LRU victim, number in the
+ * thick white border = pinned, coral ring = next LRU victim, number in the
  * corner = LRU rank. Cells pulse for one frame when they are hit (cyan) or
  * freshly loaded on a miss (coral).
  */
@@ -72,7 +73,7 @@ export function BufferGrid({ pool, activity }: { pool: FrameInfo[]; activity: Ac
       } else {
         g.setLineDash(free ? [4, 4] : [])
         g.lineWidth = f.pins > 0 ? 2.5 : 1
-        g.strokeStyle = f.pins > 0 ? COLORS.flow : f.lruRank === 0 ? COLORS.alert : COLORS.hairline
+        g.strokeStyle = f.pins > 0 ? COLORS.pinned : f.lruRank === 0 ? COLORS.alert : COLORS.hairline
         g.stroke()
         g.setLineDash([])
       }
@@ -92,7 +93,7 @@ export function BufferGrid({ pool, activity }: { pool: FrameInfo[]; activity: Ac
       g.fillStyle = f.dirty ? COLORS.dirty : COLORS.ok
       g.fillText(f.dirty ? 'dirty' : 'clean', x + 7, y + CELL - 18)
       if (f.pins > 0) {
-        g.fillStyle = COLORS.flow
+        g.fillStyle = COLORS.pinned
         g.textAlign = 'right'
         g.fillText(`pin ${f.pins}`, x + CELL - 7, y + 7)
         g.textAlign = 'left'
@@ -111,7 +112,9 @@ export function BufferGrid({ pool, activity }: { pool: FrameInfo[]; activity: Ac
       <ul className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-ink-faint">
         <li className="flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm bg-ok/40" /> clean</li>
         <li className="flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm bg-dirty/50" /> dirty</li>
-        <li className="flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm border-2 border-flow" /> pinned</li>
+        <li className="flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm border-2 border-ink" /> pinned</li>
+        <li className="flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm border border-flow shadow-[0_0_6px_var(--color-flow)]" /> hit (this frame)</li>
+        <li className="flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm border border-alert shadow-[0_0_6px_var(--color-alert)]" /> miss (this frame)</li>
         <li className="flex items-center gap-1.5"><i className="h-2.5 w-2.5 rounded-sm border border-alert" /> next victim</li>
       </ul>
     </div>
