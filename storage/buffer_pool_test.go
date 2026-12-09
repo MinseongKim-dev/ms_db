@@ -126,8 +126,10 @@ func TestEvictsLeastRecentlyUnpinned(t *testing.T) {
 
 func TestPinnedPagesAreNeverEvicted(t *testing.T) {
 	bp, dm, _ := newPool(t, 2)
-	a := mustNewPage(t, bp)
-	b := mustNewPage(t, bp)
+	// Keep the IDs, not the *Page: after a frame is evicted and reused, the
+	// old *Page points at whatever page now lives in that frame.
+	aID := mustNewPage(t, bp).ID()
+	bID := mustNewPage(t, bp).ID()
 	before := dm.NumPages()
 
 	if _, err := bp.NewPage(); !errors.Is(err, ErrBufferPoolFull) {
@@ -144,13 +146,13 @@ func TestPinnedPagesAreNeverEvicted(t *testing.T) {
 	if _, err := bp.FetchPage(c); !errors.Is(err, ErrBufferPoolFull) {
 		t.Fatalf("FetchPage with all frames pinned: got %v, want ErrBufferPoolFull", err)
 	}
-	if !resident(bp, a.ID()) || !resident(bp, b.ID()) {
+	if !resident(bp, aID) || !resident(bp, bID) {
 		t.Fatal("pinned page was evicted")
 	}
 
-	mustUnpin(t, bp, a.ID(), false)
+	mustUnpin(t, bp, aID, false)
 	mustFetch(t, bp, c) // now succeeds by evicting a
-	if resident(bp, a.ID()) {
+	if resident(bp, aID) {
 		t.Fatal("expected the unpinned page to be evicted")
 	}
 }
