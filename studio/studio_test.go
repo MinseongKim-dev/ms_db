@@ -236,3 +236,22 @@ func TestHTTPAPI(t *testing.T) {
 		t.Fatalf("index: status %d", resp.StatusCode)
 	}
 }
+
+// BenchmarkState measures how long one hub snapshot holds the engine lock,
+// i.e. the most a single frame can delay a workload operation.
+func BenchmarkState(b *testing.B) {
+	e, err := NewEngine(Config{Dir: b.TempDir(), PoolSize: 16, LeafMax: 4, InternalMax: 4})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer e.Close()
+	if _, err := e.Apply(Command{Op: "insert_range", From: 1, To: 2000}); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := e.State(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

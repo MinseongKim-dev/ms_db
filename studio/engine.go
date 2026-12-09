@@ -134,10 +134,11 @@ func (e *Engine) Close() {
 	}
 }
 
-// Apply runs one workload command.
+// Apply runs one workload command. The engine lock is taken per operation,
+// not per command, so the hub can snapshot between operations: a long
+// command shows up in the Studio as it runs instead of all at once, and a
+// snapshot never holds the engine up for more than one operation.
 func (e *Engine) Apply(c Command) (Result, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	var r Result
 	switch c.Op {
 	case "insert_range":
@@ -145,7 +146,7 @@ func (e *Engine) Apply(c Command) (Result, error) {
 			return r, fmt.Errorf("bad range %d..%d", c.From, c.To)
 		}
 		for k := c.From; k <= c.To; k++ {
-			ok, err := e.insert(k)
+			ok, err := e.locked(func() (bool, error) { return e.insert(k) })
 			if err != nil {
 				return r, err
 			}
@@ -156,7 +157,7 @@ func (e *Engine) Apply(c Command) (Result, error) {
 	case "insert_random":
 		for i := 0; i < c.Count; i++ {
 			for {
-				ok, err := e.insert(e.rng.Int63n(1_000_000))
+				ok, err := e.locked(func() (bool, error) { return e.insert(e.rng.Int63n(1_000_000)) })
 				if err != nil {
 					return r, err
 				}
@@ -167,21 +168,40 @@ func (e *Engine) Apply(c Command) (Result, error) {
 			}
 		}
 	case "delete_random":
-		for i := 0; i < c.Count && len(e.keys) > 0; i++ {
-			if err := e.remove(e.keys[e.rng.Intn(len(e.keys))]); err != nil {
+		for i := 0; i < c.Count; i++ {
+			ok, err := e.locked(func() (bool, error) {
+				if len(e.keys) == 0 {
+					return false, nil
+				}
+				return true, e.remove(e.keys[e.rng.Intn(len(e.keys))])
+			})
+			if err != nil {
 				return r, err
+			}
+			if !ok {
+				break
 			}
 			r.Applied++
 		}
 	case "reset":
-		e.dm.Close()
-		if err := e.open(); err != nil {
+		_, err := e.locked(func() (bool, error) {
+			e.dm.Close()
+			return true, e.open()
+		})
+		if err != nil {
 			return r, err
 		}
 	default:
 		return r, fmt.Errorf("unknown op %q", c.Op)
 	}
 	return r, nil
+}
+
+// locked runs one operation under the engine lock.
+func (e *Engine) locked(op func() (bool, error)) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return op()
 }
 
 // insert adds k unless it already exists. Callers hold mu.
