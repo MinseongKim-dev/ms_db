@@ -70,6 +70,9 @@ func TestEmitNeverBlocks(t *testing.T) {
 		b.Emit(BufferMiss, uint32(i), 0)
 	}
 	got := drain(b)
+	if b.LastSeq() != 100 {
+		t.Fatalf("LastSeq = %d, want 100", b.LastSeq())
+	}
 	if len(got) != 4 || b.Dropped() != 96 {
 		t.Fatalf("delivered %d, dropped %d; want 4 and 96", len(got), b.Dropped())
 	}
