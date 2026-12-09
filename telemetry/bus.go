@@ -116,6 +116,15 @@ func (b *Bus) Dropped() uint64 {
 	return b.dropped.Load()
 }
 
+// LastSeq returns the Seq of the most recent event emitted (delivered or
+// dropped); 0 if none.
+func (b *Bus) LastSeq() uint64 {
+	if b == nil {
+		return 0
+	}
+	return b.seq.Load()
+}
+
 // Close disables the bus and closes the event channel so a consumer ranging
 // over Events() finishes. Call it only after every producer has stopped
 // calling Emit; an Emit racing with Close may panic.
