@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+
+	"github.com/MinseongKim-dev/ms_db/telemetry"
 )
 
 var (
@@ -42,6 +44,7 @@ const (
 // one, even on error paths.
 type BTree struct {
 	bp          *BufferPool
+	tel         *telemetry.Bus // optional; nil emits nothing
 	root        PageID
 	leafMax     int
 	internalMax int
@@ -107,6 +110,16 @@ func loadBTree(bp *BufferPool) (*BTree, error) {
 	return bt, nil
 }
 
+// Arg values for telemetry.BTreeSplit events.
+const (
+	SplitInternal int64 = 0
+	SplitLeaf     int64 = 1
+)
+
+// SetTelemetry attaches an event bus for split, merge, borrow and root-change
+// events (nil detaches). The buffer pool has its own SetTelemetry.
+func (bt *BTree) SetTelemetry(b *telemetry.Bus) { bt.tel = b }
+
 func (bt *BTree) setRoot(id PageID) error {
 	meta, err := bt.bp.FetchPage(metaPageID)
 	if err != nil {
@@ -120,6 +133,7 @@ func (bt *BTree) setRoot(id PageID) error {
 	if err := bt.bp.UnpinPage(metaPageID, true); err != nil {
 		return err
 	}
+	bt.tel.Emit(telemetry.BTreeRootChange, uint32(id), int64(bt.root))
 	bt.root = id
 	return nil
 }
@@ -228,6 +242,7 @@ func (bt *BTree) insert(id PageID, key int64, rid RID) (*splitResult, error) {
 		if err := bt.writeNode(id, n); err != nil {
 			return nil, err
 		}
+		bt.tel.Emit(telemetry.BTreeSplit, uint32(id), SplitLeaf)
 		return &splitResult{key: right.keys[0], right: rightID}, nil
 	}
 
@@ -258,6 +273,7 @@ func (bt *BTree) insert(id PageID, key int64, rid RID) (*splitResult, error) {
 	if err := bt.writeNode(id, n); err != nil {
 		return nil, err
 	}
+	bt.tel.Emit(telemetry.BTreeSplit, uint32(id), SplitInternal)
 	return &splitResult{key: up, right: rightID}, nil
 }
 
@@ -338,6 +354,7 @@ func (bt *BTree) rebalance(parent *node, i int) error {
 		}
 		if len(left.keys) > bt.minKeys(left) {
 			borrowFromLeft(parent, i, left, child)
+			bt.tel.Emit(telemetry.BTreeBorrow, uint32(childID), int64(leftID))
 			return bt.writeNodes(leftID, left, childID, child)
 		}
 	}
@@ -348,6 +365,7 @@ func (bt *BTree) rebalance(parent *node, i int) error {
 		}
 		if len(right.keys) > bt.minKeys(right) {
 			borrowFromRight(parent, i, child, right)
+			bt.tel.Emit(telemetry.BTreeBorrow, uint32(childID), int64(rightID))
 			return bt.writeNodes(childID, child, rightID, right)
 		}
 	}
@@ -356,11 +374,13 @@ func (bt *BTree) rebalance(parent *node, i int) error {
 	// right-hand page is dropped from the tree (not yet recycled).
 	if left != nil {
 		mergeInto(left, child, parent.keys[i-1])
+		bt.tel.Emit(telemetry.BTreeMerge, uint32(leftID), int64(childID))
 		parent.keys = removeAt(parent.keys, i-1)
 		parent.children = removeAt(parent.children, i)
 		return bt.writeNode(leftID, left)
 	}
 	mergeInto(child, right, parent.keys[i])
+	bt.tel.Emit(telemetry.BTreeMerge, uint32(childID), int64(rightID))
 	parent.keys = removeAt(parent.keys, i)
 	parent.children = removeAt(parent.children, i+1)
 	return bt.writeNode(childID, child)

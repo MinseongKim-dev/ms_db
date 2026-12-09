@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	"github.com/MinseongKim-dev/ms_db/telemetry"
 )
 
 var (
@@ -44,7 +46,8 @@ func (p *Page) Data() []byte { return p.data }
 // under one mutex. That serializes I/O but keeps a page from being read and
 // evicted at the same time.
 type BufferPool struct {
-	dm *DiskManager
+	dm  *DiskManager
+	tel *telemetry.Bus // optional; nil emits nothing
 
 	mu        sync.Mutex
 	frames    []*Page
@@ -74,6 +77,10 @@ func NewBufferPool(dm *DiskManager, size int) *BufferPool {
 	return bp
 }
 
+// SetTelemetry attaches an event bus (nil detaches). Call it before the pool
+// is used concurrently.
+func (bp *BufferPool) SetTelemetry(b *telemetry.Bus) { bp.tel = b }
+
 // FetchPage pins page id, reading it from disk if it is not resident.
 func (bp *BufferPool) FetchPage(id PageID) (*Page, error) {
 	bp.mu.Lock()
@@ -82,9 +89,11 @@ func (bp *BufferPool) FetchPage(id PageID) (*Page, error) {
 	if f, ok := bp.pageTable[id]; ok {
 		p := bp.frames[f]
 		bp.pin(f)
+		bp.tel.Emit(telemetry.BufferHit, uint32(id), 0)
 		return p, nil
 	}
 
+	bp.tel.Emit(telemetry.BufferMiss, uint32(id), 0)
 	f, err := bp.takeFrame()
 	if err != nil {
 		return nil, err
@@ -213,6 +222,7 @@ func (bp *BufferPool) takeFrame() (int, error) {
 	bp.lru.Remove(e)
 	delete(bp.lruElem, f)
 	delete(bp.pageTable, victim.id)
+	bp.tel.Emit(telemetry.BufferEvict, uint32(victim.id), 0)
 	victim.id = InvalidPageID
 	return f, nil
 }
@@ -226,5 +236,6 @@ func (bp *BufferPool) writeBack(p *Page) error {
 		return err
 	}
 	p.dirty = false
+	bp.tel.Emit(telemetry.BufferWriteBack, uint32(p.id), 0)
 	return nil
 }

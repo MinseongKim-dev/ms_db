@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-MS_DB is a personal toy database engine written from scratch in Go (module `github.com/MinseongKim-dev/ms_db`, Go 1.22), following a 5-phase roadmap equivalent to CMU 15-445 BusTub. Implemented so far (Phase 1): `storage.DiskManager`, `storage.SlottedPage`, and `storage.BTree` (B+Tree over int64 keys → RID, with delete rebalancing). Everything else in the design below comes from the project PRD/TRD and describes the target, not existing code; `execution/` and `transaction/` hold only READMEs, and `main.go` is empty.
+MS_DB is a personal toy database engine written from scratch in Go (module `github.com/MinseongKim-dev/ms_db`, Go 1.22), following a 5-phase roadmap equivalent to CMU 15-445 BusTub. Implemented so far (Phase 1): `storage.DiskManager`, `storage.SlottedPage`, `storage.BufferPool` (LRU, pin/unpin), and `storage.BTree` (B+Tree over int64 keys → RID, with delete rebalancing, on the buffer pool); plus `telemetry.Bus`, a non-blocking engine event bus. Everything else in the design below comes from the project PRD/TRD and describes the target, not existing code; `execution/` and `transaction/` hold only READMEs, and `main.go` is empty.
 
 ## Commands
 
@@ -20,7 +20,7 @@ go test -race ./...                     # required for txn/recovery/consensus wo
 
 ## Architecture (target)
 
-Single Go binary with layered modules. Dependency direction is strictly **storage → txn/query → recovery → consensus**; never add a reverse import.
+Single Go binary with layered modules. Dependency direction is strictly **storage → txn/query → recovery → consensus**; never add a reverse import. `telemetry/` is a leaf package (imports nothing from the engine) that any module may import to emit events; hooks call `bus.Emit(...)` on an optional `*telemetry.Bus` that is nil or disabled by default.
 
 | Module | Current dir | Responsibility |
 | --- | --- | --- |
