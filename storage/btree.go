@@ -497,3 +497,84 @@ func insertAt[T any](s []T, i int, v T) []T {
 func removeAt[T any](s []T, i int) []T {
 	return append(s[:i], s[i+1:]...)
 }
+
+// NodeInfo is one node of a TreeSnapshot.
+type NodeInfo struct {
+	Page     PageID   `json:"page"`
+	Leaf     bool     `json:"leaf"`
+	Depth    int      `json:"depth"`
+	Keys     []int64  `json:"keys"`
+	Children []PageID `json:"children,omitempty"`
+	Next     PageID   `json:"next"` // leaves only; InvalidPageID for the last leaf
+}
+
+// TreeSnapshot is a read-only picture of the whole tree for observers.
+type TreeSnapshot struct {
+	Root        PageID     `json:"root"`
+	Height      int        `json:"height"`
+	LeafMax     int        `json:"leafMax"`
+	InternalMax int        `json:"internalMax"`
+	Nodes       []NodeInfo `json:"nodes"` // breadth-first, left to right
+	Truncated   bool       `json:"truncated"`
+}
+
+// Snapshot walks the tree breadth-first through BufferPool.PeekPage, so it
+// changes neither pins, LRU order nor telemetry. maxNodes > 0 caps the number
+// of nodes returned (Truncated reports the cut).
+func (bt *BTree) Snapshot(maxNodes int) (TreeSnapshot, error) {
+	snap := TreeSnapshot{Root: bt.root, LeafMax: bt.leafMax, InternalMax: bt.internalMax}
+	buf := make([]byte, PageDataSize)
+	type item struct {
+		id    PageID
+		depth int
+	}
+	queue := []item{{bt.root, 0}}
+	for len(queue) > 0 {
+		it := queue[0]
+		queue = queue[1:]
+		if err := bt.bp.PeekPage(it.id, buf); err != nil {
+			return snap, err
+		}
+		n, err := decodeNode(buf)
+		if err != nil {
+			return snap, fmt.Errorf("page %d: %w", it.id, err)
+		}
+		if it.depth+1 > snap.Height {
+			snap.Height = it.depth + 1
+		}
+		if maxNodes > 0 && len(snap.Nodes) == maxNodes {
+			snap.Truncated = true
+			break
+		}
+		info := NodeInfo{Page: it.id, Leaf: n.leaf, Depth: it.depth, Keys: n.keys, Next: InvalidPageID}
+		if n.leaf {
+			info.Next = n.next
+		} else {
+			info.Children = n.children
+		}
+		snap.Nodes = append(snap.Nodes, info)
+		for _, c := range n.children {
+			queue = append(queue, item{c, it.depth + 1})
+		}
+	}
+	if snap.Truncated {
+		// All leaves share one depth, so the leftmost path gives the height.
+		h, id := 0, bt.root
+		for {
+			h++
+			if err := bt.bp.PeekPage(id, buf); err != nil {
+				return snap, err
+			}
+			n, err := decodeNode(buf)
+			if err != nil {
+				return snap, err
+			}
+			if n.leaf {
+				break
+			}
+			id = n.children[0]
+		}
+		snap.Height = h
+	}
+	return snap, nil
+}
