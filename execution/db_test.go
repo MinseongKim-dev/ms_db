@@ -2,6 +2,7 @@ package execution
 
 import (
 	"fmt"
+	"github.com/MinseongKim-dev/ms_db/execution/sql"
 	"strings"
 	"testing"
 )
@@ -209,5 +210,39 @@ func TestSQLErrors(t *testing.T) {
 	exec(t, db, "CREATE TABLE b (x INT)")
 	if _, err := db.Exec("SELECT x FROM a JOIN b ON a.x = b.x"); err == nil {
 		t.Fatal("ambiguous column x resolved without error")
+	}
+}
+
+// JoinAuto must really choose a hash join for an equi-join, building on the
+// smaller table, or TestSQLJoinAlgorithmsAgree compares NLJ with itself.
+func TestPlannerJoinChoice(t *testing.T) {
+	db := openDB(t, t.TempDir(), JoinAuto)
+	defer db.Close()
+	seed(t, db)
+	plan := func(q string) Executor {
+		st, err := sql.Parse(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, _, err := db.planSelect(st.(*sql.Select))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Projection → (Filter →) join
+		e := p.(*projection).child
+		if f, ok := e.(*filter); ok {
+			e = f.child
+		}
+		return e
+	}
+	hj, ok := plan("SELECT * FROM users u JOIN orders o ON o.uid = u.id").(*hashJoin)
+	if !ok {
+		t.Fatal("equi-join not planned as hash join")
+	}
+	if !hj.buildLeft { // users (50 rows) is smaller than orders (400)
+		t.Fatal("hash join builds on the larger table")
+	}
+	if _, ok := plan("SELECT * FROM users u JOIN orders o ON u.id < o.uid").(*nestedLoopJoin); !ok {
+		t.Fatal("non-equi join not planned as nested loop")
 	}
 }
