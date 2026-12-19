@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/MinseongKim-dev/ms_db/storage"
+	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
 // Executor is a Volcano-style iterator. Init (re)starts it from the
@@ -12,7 +12,9 @@ import (
 // or ok=false when exhausted.
 //
 // Executors never hold a buffer-pool pin between calls (SeqScan relies on
-// storage.TableIterator for that), so abandoning a plan midway leaks nothing.
+// storage.TableIterator for that), so abandoning a plan midway leaks no
+// frame. Transaction locks taken in Init are held until the transaction
+// ends (strict 2PL), not until the executor finishes.
 type Executor interface {
 	Schema() *Schema
 	Init() error
@@ -42,33 +44,44 @@ func Collect(e Executor) ([]Tuple, error) {
 type seqScan struct {
 	table  *TableInfo
 	schema *Schema
-	it     *storage.TableIterator
+	tx     *Tx // nil: no locking (executor tests)
+	it     *rowIter
 }
 
-// NewSeqScan scans every row of table; alias qualifies its columns.
+// NewSeqScan scans every live row of table; alias qualifies its columns.
+// It takes no transaction locks; the planner uses newTxnSeqScan.
 func NewSeqScan(table *TableInfo, alias string) Executor {
+	return newTxnSeqScan(nil, table, alias)
+}
+
+// newTxnSeqScan scans under tx, taking a table-level S lock in Init. A
+// whole-table S lock (rather than S locks on the rows read) is what keeps
+// the scan free of phantoms: an INSERT needs IX on the table, which S
+// blocks until this transaction ends.
+func newTxnSeqScan(tx *Tx, table *TableInfo, alias string) Executor {
 	cols := append([]Column(nil), table.Schema.Columns...)
 	for i := range cols {
 		cols[i].Table = alias
 	}
-	return &seqScan{table: table, schema: NewSchema(cols...)}
+	return &seqScan{table: table, schema: NewSchema(cols...), tx: tx}
 }
 
 func (s *seqScan) Schema() *Schema { return s.schema }
 func (s *seqScan) Init() error {
-	s.it = s.table.Heap.Iterator()
+	if s.tx != nil {
+		if err := s.tx.lock(transaction.TableResource(s.table.Name), transaction.S); err != nil {
+			return err
+		}
+	}
+	s.it = s.table.rows()
 	return nil
 }
 func (s *seqScan) Next() (Tuple, bool, error) {
 	if s.it == nil {
 		return nil, false, fmt.Errorf("execution: Next before Init")
 	}
-	_, b, ok, err := s.it.Next()
-	if err != nil || !ok {
-		return nil, false, err
-	}
-	t, err := DecodeTuple(s.table.Schema, b)
-	return t, err == nil, err
+	_, t, ok, err := s.it.Next()
+	return t, ok, err
 }
 
 // ---- Filter ----

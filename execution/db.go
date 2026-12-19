@@ -1,9 +1,12 @@
 package execution
 
 import (
+	"errors"
 	"fmt"
+	"time"
 
 	"github.com/MinseongKim-dev/ms_db/execution/sql"
+	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
 // JoinAlgorithm selects how the planner executes an equi-join.
@@ -23,19 +26,24 @@ type Options struct {
 	PoolSize  int           // frames per table file (default 64)
 	Join      JoinAlgorithm // default JoinAuto
 	BlockSize int           // left rows per nested-loop block (default 128)
+
+	// DeadlockInterval is how often the deadlock detector runs (default 50ms).
+	DeadlockInterval time.Duration
 }
 
 // Result is the outcome of one statement.
 type Result struct {
 	Columns      []string // SELECT only
 	Rows         []Tuple  // SELECT only
-	RowsAffected int      // INSERT only
+	RowsAffected int      // INSERT, UPDATE, DELETE
 }
 
-// DB runs SQL statements against a catalog in a directory. Not safe for
-// concurrent use (transactions are Phase 3).
+// DB runs SQL statements against a catalog in a directory. It is safe for
+// concurrent use: each statement runs in a transaction (its own, for Exec)
+// isolated by strict two-phase locking.
 type DB struct {
 	cat  *Catalog
+	txm  *transaction.Manager
 	opts Options
 }
 
@@ -55,11 +63,20 @@ func Open(dir string, opts *Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DB{cat: cat, opts: o}, nil
+	var interval time.Duration
+	if opts != nil {
+		interval = opts.DeadlockInterval
+	}
+	txm := transaction.NewManager(&transaction.Options{DetectInterval: interval})
+	return &DB{cat: cat, txm: txm, opts: o}, nil
 }
 
-// Close flushes and closes every table.
-func (db *DB) Close() error { return db.cat.Close() }
+// Close stops the deadlock detector and flushes and closes every table.
+// Every transaction must have finished.
+func (db *DB) Close() error {
+	db.txm.Close()
+	return db.cat.Close()
+}
 
 // PinnedPages reports pinned pages across all tables; zero between queries.
 func (db *DB) PinnedPages() int { return db.cat.PinnedPages() }
@@ -67,29 +84,25 @@ func (db *DB) PinnedPages() int { return db.cat.PinnedPages() }
 // Catalog exposes the catalog for tools such as the Studio.
 func (db *DB) Catalog() *Catalog { return db.cat }
 
-// Exec parses, plans and runs one statement.
+// Exec runs one statement in its own transaction, committing on success and
+// rolling back on any error. Transaction control statements need a Session.
+//
+// An error wrapping transaction.ErrPostCommit comes with a non-nil Result:
+// the statement committed and must not be retried.
 func (db *DB) Exec(query string) (*Result, error) {
-	st, err := sql.Parse(query)
+	tx := db.Begin()
+	res, err := tx.Exec(query)
 	if err != nil {
+		tx.Rollback()
 		return nil, err
 	}
-	switch s := st.(type) {
-	case *sql.CreateTable:
-		return db.createTable(s)
-	case *sql.Insert:
-		return db.insert(s)
-	case *sql.Select:
-		plan, names, err := db.planSelect(s)
-		if err != nil {
-			return nil, err
+	if err := tx.Commit(); err != nil {
+		if errors.Is(err, transaction.ErrPostCommit) {
+			return res, err
 		}
-		rows, err := Collect(plan)
-		if err != nil {
-			return nil, err
-		}
-		return &Result{Columns: names, Rows: rows}, nil
+		return nil, err
 	}
-	return nil, fmt.Errorf("execution: unsupported statement %T", st)
+	return res, nil
 }
 
 func (db *DB) createTable(s *sql.CreateTable) (*Result, error) {
@@ -107,8 +120,10 @@ func (db *DB) createTable(s *sql.CreateTable) (*Result, error) {
 }
 
 // insert validates and encodes every row before writing any, so a bad row
-// leaves the table untouched.
-func (db *DB) insert(s *sql.Insert) (*Result, error) {
+// writes nothing. It takes IX on the table (concurrent inserts proceed, any
+// scan's S lock waits) and X on each new row, and registers an undo that
+// removes the row physically.
+func (db *DB) insert(tx *Tx, s *sql.Insert) (*Result, error) {
 	ti, err := db.cat.Table(s.Table)
 	if err != nil {
 		return nil, err
@@ -156,8 +171,12 @@ func (db *DB) insert(s *sql.Insert) (*Result, error) {
 		}
 		encoded = append(encoded, b)
 	}
+
+	if err := tx.lock(transaction.TableResource(ti.Name), transaction.IX); err != nil {
+		return nil, err
+	}
 	for _, b := range encoded {
-		if _, err := ti.Heap.Insert(b); err != nil {
+		if _, err := tx.insertRow(ti, b); err != nil {
 			return nil, err
 		}
 	}

@@ -222,6 +222,17 @@ func (th *TableHeap) Delete(rid RID) error {
 	})
 }
 
+// Overwrite replaces the tuple at rid in place with data of the same length
+// (ErrTupleSizeChanged otherwise), keeping its RID.
+func (th *TableHeap) Overwrite(rid RID, data []byte) error {
+	return th.withDataPage(rid.Page, func(_ []byte, sp *SlottedPage) (bool, error) {
+		if err := sp.Overwrite(rid.Slot, data); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+}
+
 // TableIterator scans a TableHeap in RID order (page chain order, then slot).
 //
 // It holds only a cursor between Next calls, never a pin, so an executor can

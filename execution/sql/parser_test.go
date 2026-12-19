@@ -103,3 +103,62 @@ func TestParseErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestParseUpdateDelete(t *testing.T) {
+	up := mustParse(t, "UPDATE acct SET bal = bal + 10, note = 'x' WHERE id = 3").(*Update)
+	if up.Table != "acct" || len(up.Set) != 2 || up.Set[0].Column != "bal" {
+		t.Fatalf("got %+v", up)
+	}
+	if got := up.Set[0].Value.String(); got != "(bal + 10)" {
+		t.Fatalf("SET expr = %s", got)
+	}
+	if up.Where == nil {
+		t.Fatal("WHERE lost")
+	}
+	// Arithmetic binds tighter than comparison, left-associative.
+	sel := mustParse(t, "SELECT a FROM t WHERE a - 1 - 2 > b + 3").(*Select)
+	if got := sel.Where.String(); got != "(((a - 1) - 2) > (b + 3))" {
+		t.Fatalf("arith precedence: %s", got)
+	}
+	del := mustParse(t, "delete from acct").(*Delete)
+	if del.Table != "acct" || del.Where != nil {
+		t.Fatalf("got %+v", del)
+	}
+	for src, want := range map[string]TxnControl{
+		"BEGIN": TxnBegin, "begin;": TxnBegin, "COMMIT": TxnCommit, "ROLLBACK": TxnRollback,
+	} {
+		if tc, ok := mustParse(t, src).(*TxnStmt); !ok || tc.Op != want {
+			t.Fatalf("%s parsed as %+v", src, tc)
+		}
+	}
+	for _, src := range []string{"UPDATE t", "UPDATE t SET", "UPDATE t SET a", "DELETE t", "BEGIN WORK x"} {
+		if _, err := Parse(src); err == nil {
+			t.Errorf("Parse(%q) succeeded", src)
+		}
+	}
+}
+
+// Only core keywords are reserved; the rest are keywords only where the
+// grammar expects one and plain names everywhere else.
+func TestUnreservedKeywordsAsNames(t *testing.T) {
+	ct := mustParse(t, "CREATE TABLE commit (set INT, begin VARCHAR)").(*CreateTable)
+	if ct.Name != "commit" || ct.Columns[0].Name != "set" || ct.Columns[1].Name != "begin" {
+		t.Fatalf("got %+v", ct)
+	}
+	sel := mustParse(t, "SELECT set, c.begin AS rollback FROM commit c WHERE set = 1").(*Select)
+	if sel.Items[0].Expr.String() != "set" || sel.Items[1].Alias != "rollback" || sel.From.Name != "commit" {
+		t.Fatalf("got %+v", sel)
+	}
+	up := mustParse(t, "UPDATE update SET set = set + 1 WHERE delete = 0").(*Update)
+	if up.Table != "update" || up.Set[0].Column != "set" {
+		t.Fatalf("got %+v", up)
+	}
+	if !IsReserved("select") || !IsReserved("FROM") || IsReserved("set") || IsReserved("commit") {
+		t.Fatal("IsReserved misclassifies")
+	}
+	for _, src := range []string{"CREATE TABLE select (a INT)", "SELECT from FROM t"} {
+		if _, err := Parse(src); err == nil {
+			t.Errorf("Parse(%q) succeeded; reserved words are not names", src)
+		}
+	}
+}

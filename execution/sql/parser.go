@@ -23,12 +23,26 @@ type token struct {
 	pos  int
 }
 
-var keywords = map[string]bool{
-	"SELECT": true, "FROM": true, "WHERE": true, "JOIN": true, "INNER": true, "ON": true,
-	"AND": true, "OR": true, "AS": true, "GROUP": true, "ORDER": true, "BY": true,
-	"ASC": true, "DESC": true, "CREATE": true, "TABLE": true, "INSERT": true,
-	"INTO": true, "VALUES": true,
-}
+// reserved keywords can never be names. Unreserved keywords are keywords
+// only where the grammar expects one (UPDATE at the start of a statement,
+// SET after the table name, ...) and plain names everywhere else, so adding
+// a statement keyword never breaks an existing table or column name.
+var (
+	reserved = map[string]bool{
+		"SELECT": true, "FROM": true, "WHERE": true, "JOIN": true, "INNER": true, "ON": true,
+		"AND": true, "OR": true, "AS": true, "GROUP": true, "ORDER": true, "BY": true,
+		"ASC": true, "DESC": true, "CREATE": true, "TABLE": true, "INSERT": true,
+		"INTO": true, "VALUES": true,
+	}
+	unreserved = map[string]bool{
+		"UPDATE": true, "SET": true, "DELETE": true,
+		"BEGIN": true, "COMMIT": true, "ROLLBACK": true,
+	}
+)
+
+// IsReserved reports whether word (any case) is a reserved keyword and so
+// cannot name a table or column.
+func IsReserved(word string) bool { return reserved[strings.ToUpper(word)] }
 
 func lex(src string) ([]token, error) {
 	var toks []token
@@ -44,7 +58,7 @@ func lex(src string) ([]token, error) {
 				i++
 			}
 			word := src[start:i]
-			if up := strings.ToUpper(word); keywords[up] {
+			if up := strings.ToUpper(word); reserved[up] || unreserved[up] {
 				toks = append(toks, token{tKeyword, up, start})
 			} else {
 				toks = append(toks, token{tIdent, strings.ToLower(word), start})
@@ -89,7 +103,7 @@ func lex(src string) ([]token, error) {
 				}
 				toks = append(toks, token{tSymbol, two, start})
 				i += 2
-			case strings.IndexByte("(),;*.=<>-", c) >= 0:
+			case strings.IndexByte("(),;*.=<>-+", c) >= 0:
 				toks = append(toks, token{tSymbol, string(c), start})
 				i++
 			default:
@@ -173,13 +187,19 @@ func (p *parser) expectSym(s string) error {
 	return nil
 }
 
+// isName reports whether t can be used as a table, column or alias name:
+// an identifier or an unreserved keyword.
+func isName(t token) bool {
+	return t.kind == tIdent || (t.kind == tKeyword && unreserved[t.text])
+}
+
 func (p *parser) ident() (string, error) {
 	t := p.peek()
-	if t.kind != tIdent {
+	if !isName(t) {
 		return "", p.errorf(t, "expected identifier")
 	}
 	p.pos++
-	return t.text, nil
+	return strings.ToLower(t.text), nil
 }
 
 func (p *parser) statement() (Statement, error) {
@@ -190,8 +210,18 @@ func (p *parser) statement() (Statement, error) {
 		return p.createTable()
 	case p.acceptKw("INSERT"):
 		return p.insert()
+	case p.acceptKw("UPDATE"):
+		return p.update()
+	case p.acceptKw("DELETE"):
+		return p.delete()
+	case p.acceptKw("BEGIN"):
+		return &TxnStmt{Op: TxnBegin}, nil
+	case p.acceptKw("COMMIT"):
+		return &TxnStmt{Op: TxnCommit}, nil
+	case p.acceptKw("ROLLBACK"):
+		return &TxnStmt{Op: TxnRollback}, nil
 	}
-	return nil, p.errorf(p.peek(), "expected SELECT, CREATE TABLE or INSERT")
+	return nil, p.errorf(p.peek(), "expected a statement")
 }
 
 func (p *parser) createTable() (Statement, error) {
@@ -292,6 +322,57 @@ func (p *parser) insert() (Statement, error) {
 	}
 }
 
+func (p *parser) update() (Statement, error) {
+	table, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectKw("SET"); err != nil {
+		return nil, err
+	}
+	up := &Update{Table: table}
+	for {
+		col, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectSym("="); err != nil {
+			return nil, err
+		}
+		v, err := p.expr()
+		if err != nil {
+			return nil, err
+		}
+		up.Set = append(up.Set, Assignment{Column: col, Value: v})
+		if !p.acceptSym(",") {
+			break
+		}
+	}
+	if p.acceptKw("WHERE") {
+		if up.Where, err = p.expr(); err != nil {
+			return nil, err
+		}
+	}
+	return up, nil
+}
+
+func (p *parser) delete() (Statement, error) {
+	if err := p.expectKw("FROM"); err != nil {
+		return nil, err
+	}
+	table, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	del := &Delete{Table: table}
+	if p.acceptKw("WHERE") {
+		if del.Where, err = p.expr(); err != nil {
+			return nil, err
+		}
+	}
+	return del, nil
+}
+
 func (p *parser) selectStmt() (Statement, error) {
 	sel := &Select{}
 	for {
@@ -307,7 +388,7 @@ func (p *parser) selectStmt() (Statement, error) {
 				if item.Alias, err = p.ident(); err != nil {
 					return nil, err
 				}
-			} else if p.peek().kind == tIdent {
+			} else if isName(p.peek()) {
 				item.Alias, _ = p.ident()
 			}
 			sel.Items = append(sel.Items, item)
@@ -393,13 +474,13 @@ func (p *parser) tableRef() (TableRef, error) {
 		if ref.Alias, err = p.ident(); err != nil {
 			return TableRef{}, err
 		}
-	} else if p.peek().kind == tIdent {
+	} else if isName(p.peek()) {
 		ref.Alias, _ = p.ident()
 	}
 	return ref, nil
 }
 
-// expr parses with precedence OR < AND < comparison < primary.
+// expr parses with precedence OR < AND < comparison < +,- < primary.
 func (p *parser) expr() (Expr, error) {
 	l, err := p.andExpr()
 	if err != nil {
@@ -431,7 +512,7 @@ func (p *parser) andExpr() (Expr, error) {
 }
 
 func (p *parser) cmpExpr() (Expr, error) {
-	l, err := p.primary()
+	l, err := p.addExpr()
 	if err != nil {
 		return nil, err
 	}
@@ -439,7 +520,7 @@ func (p *parser) cmpExpr() (Expr, error) {
 		switch t.text {
 		case "=", "<>", "<", "<=", ">", ">=":
 			p.pos++
-			r, err := p.primary()
+			r, err := p.addExpr()
 			if err != nil {
 				return nil, err
 			}
@@ -449,8 +530,32 @@ func (p *parser) cmpExpr() (Expr, error) {
 	return l, nil
 }
 
+// addExpr parses left-associative + and -. A '-' right after an operand is
+// subtraction; elsewhere primary treats it as the sign of a literal.
+func (p *parser) addExpr() (Expr, error) {
+	l, err := p.primary()
+	if err != nil {
+		return nil, err
+	}
+	for {
+		t := p.peek()
+		if t.kind != tSymbol || (t.text != "+" && t.text != "-") {
+			return l, nil
+		}
+		p.pos++
+		r, err := p.primary()
+		if err != nil {
+			return nil, err
+		}
+		l = &Binary{Op: t.text, L: l, R: r}
+	}
+}
+
 func (p *parser) primary() (Expr, error) {
 	t := p.next()
+	if isName(t) {
+		t.kind, t.text = tIdent, strings.ToLower(t.text)
+	}
 	switch t.kind {
 	case tInt:
 		return parseInt(p, t, t.text)

@@ -1,6 +1,9 @@
 package execution
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -83,5 +86,49 @@ func TestCatalogRejectsBadDefinitions(t *testing.T) {
 		if _, err := cat.CreateTable(b.name, b.cols); err == nil {
 			t.Fatalf("CreateTable(%q, %v) succeeded", b.name, b.cols)
 		}
+	}
+}
+
+// A directory written by another on-disk format is refused with a clear
+// error instead of being misread (rows shifted by the row header byte).
+func TestCatalogRejectsOtherFormat(t *testing.T) {
+	dir := t.TempDir()
+	cat, err := OpenCatalog(dir, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat.Close()
+	if _, err := OpenCatalog(dir, 8); err != nil {
+		t.Fatalf("reopening same format: %v", err)
+	}
+
+	// Simulate an older format.
+	if err := os.WriteFile(filepath.Join(dir, formatFile), []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenCatalog(dir, 8); !errors.Is(err, ErrIncompatibleFormat) {
+		t.Fatalf("format 1 dir: err=%v, want ErrIncompatibleFormat", err)
+	}
+	// A catalog with no format marker at all predates versioning.
+	os.Remove(filepath.Join(dir, formatFile))
+	if _, err := OpenCatalog(dir, 8); !errors.Is(err, ErrIncompatibleFormat) {
+		t.Fatalf("unversioned dir: err=%v, want ErrIncompatibleFormat", err)
+	}
+}
+
+func TestCatalogRejectsReservedNames(t *testing.T) {
+	cat, err := OpenCatalog(t.TempDir(), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	if _, err := cat.CreateTable("select", usersCols()); err == nil {
+		t.Fatal("table named select accepted")
+	}
+	if _, err := cat.CreateTable("t", []Column{{Name: "from", Type: TypeInt}}); err == nil {
+		t.Fatal("column named from accepted")
+	}
+	if _, err := cat.CreateTable("commit", []Column{{Name: "set", Type: TypeInt}}); err != nil {
+		t.Fatalf("unreserved names rejected: %v", err)
 	}
 }
