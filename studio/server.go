@@ -35,6 +35,25 @@ func NewServer(e *Engine, h *Hub) http.Handler {
 		writeJSON(w, res)
 	})
 
+	mux.HandleFunc("POST /api/sql", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SQL string `json:"sql"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, e.SQL(req.SQL))
+	})
+
+	mux.HandleFunc("POST /api/checkpoint", func(w http.ResponseWriter, r *http.Request) {
+		if err := e.Checkpoint(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
+	})
+
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {

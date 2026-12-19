@@ -36,7 +36,8 @@ var (
 	}
 	unreserved = map[string]bool{
 		"UPDATE": true, "SET": true, "DELETE": true,
-		"BEGIN": true, "COMMIT": true, "ROLLBACK": true,
+		"BEGIN": true, "COMMIT": true, "ROLLBACK": true, "OF": true,
+		"INDEX": true,
 	}
 )
 
@@ -207,6 +208,9 @@ func (p *parser) statement() (Statement, error) {
 	case p.acceptKw("SELECT"):
 		return p.selectStmt()
 	case p.acceptKw("CREATE"):
+		if p.acceptKw("INDEX") {
+			return p.createIndex()
+		}
 		return p.createTable()
 	case p.acceptKw("INSERT"):
 		return p.insert()
@@ -222,6 +226,29 @@ func (p *parser) statement() (Statement, error) {
 		return &TxnStmt{Op: TxnRollback}, nil
 	}
 	return nil, p.errorf(p.peek(), "expected a statement")
+}
+
+// createIndex parses the rest of CREATE INDEX name ON table (column).
+func (p *parser) createIndex() (Statement, error) {
+	name, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectKw("ON"); err != nil {
+		return nil, err
+	}
+	table, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectSym("("); err != nil {
+		return nil, err
+	}
+	col, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	return &CreateIndex{Name: name, Table: table, Column: col}, p.expectSym(")")
 }
 
 func (p *parser) createTable() (Statement, error) {
@@ -461,7 +488,26 @@ func (p *parser) selectStmt() (Statement, error) {
 			}
 		}
 	}
+	if p.atAsOf() {
+		p.pos += 2
+		t := p.next()
+		v, err := strconv.ParseUint(t.text, 10, 64)
+		if err != nil {
+			return nil, p.errorf(t, "commit number %s out of range", t.text)
+		}
+		sel.AsOf = &v
+	}
 	return sel, nil
+}
+
+// atAsOf reports whether the next tokens are AS OF <number>. OF is an
+// unreserved keyword, so "AS of" without a number is an alias named of.
+func (p *parser) atAsOf() bool {
+	if p.pos+2 >= len(p.toks) {
+		return false
+	}
+	a, b, c := p.toks[p.pos], p.toks[p.pos+1], p.toks[p.pos+2]
+	return a.kind == tKeyword && a.text == "AS" && b.kind == tKeyword && b.text == "OF" && c.kind == tInt
 }
 
 func (p *parser) tableRef() (TableRef, error) {
@@ -470,6 +516,9 @@ func (p *parser) tableRef() (TableRef, error) {
 		return TableRef{}, err
 	}
 	ref := TableRef{Name: name, Alias: name}
+	if p.atAsOf() {
+		return ref, nil
+	}
 	if p.acceptKw("AS") {
 		if ref.Alias, err = p.ident(); err != nil {
 			return TableRef{}, err

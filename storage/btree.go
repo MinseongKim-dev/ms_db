@@ -20,6 +20,9 @@ var (
 type BTreeOptions struct {
 	LeafMax     int // 3..maxLeafKeys
 	InternalMax int // 3..maxInternalKeys
+	// Duplicates lets several entries share a key (a secondary index over
+	// MVCC row versions). Each entry is then identified by (key, RID).
+	Duplicates bool
 }
 
 const (
@@ -27,13 +30,22 @@ const (
 	btreeMagic        = 0x5442534d // "MSBT"
 )
 
-// BTree is a B+Tree index from unique int64 keys to RIDs, stored in its own
-// file and accessed through a BufferPool.
+// BTree is a B+Tree index from int64 keys to RIDs, stored in its own file
+// and accessed through a BufferPool.
 //
-// Page 0 is a meta page (magic | root PageID | leafMax | internalMax); every
-// other page is one node. Values live only in leaves, and leaves are linked
-// left to right for range scans. Internal node keys[i] separates children[i]
-// (keys < keys[i]) from children[i+1] (keys >= keys[i]).
+// Entries are ordered by (key, RID), not by key alone, so every entry is
+// unique even when keys repeat (the RID is a tiebreaker, as with the heap
+// TID in Postgres indexes). That keeps splits, borrows and merges exactly as
+// they are for unique keys: a separator is a full (key, RID) pair, and a
+// lookup for a key starts at (key, smallest RID) and scans right along the
+// leaf chain. Without Duplicates, Insert also refuses a second entry for a
+// key, which gives the classic unique index.
+//
+// Page 0 is a meta page (magic | root PageID | leafMax | internalMax |
+// duplicates); every other page is one node. Values live only in leaves, and
+// leaves are linked left to right for range scans. Internal node entry i
+// separates children[i] (entries < (keys[i], rids[i])) from children[i+1]
+// (entries >= it).
 //
 // Not safe for concurrent use (latch crabbing is Phase 3), and a crash in the
 // middle of a split or merge can leave the file inconsistent (WAL is Phase 4).
@@ -48,6 +60,7 @@ type BTree struct {
 	root        PageID
 	leafMax     int
 	internalMax int
+	dups        bool
 }
 
 // OpenBTree opens the index stored in bp's file, creating an empty tree if the
@@ -59,13 +72,20 @@ func OpenBTree(bp *BufferPool, opts *BTreeOptions) (*BTree, error) {
 
 	bt := &BTree{bp: bp, leafMax: maxLeafKeys, internalMax: maxInternalKeys}
 	if opts != nil {
-		if opts.LeafMax < 3 || opts.LeafMax > maxLeafKeys {
-			return nil, fmt.Errorf("storage: LeafMax %d out of range [3, %d]", opts.LeafMax, maxLeafKeys)
+		// Zero keeps the page-sized default for that node kind.
+		if opts.LeafMax != 0 {
+			if opts.LeafMax < 3 || opts.LeafMax > maxLeafKeys {
+				return nil, fmt.Errorf("storage: LeafMax %d out of range [3, %d]", opts.LeafMax, maxLeafKeys)
+			}
+			bt.leafMax = opts.LeafMax
 		}
-		if opts.InternalMax < 3 || opts.InternalMax > maxInternalKeys {
-			return nil, fmt.Errorf("storage: InternalMax %d out of range [3, %d]", opts.InternalMax, maxInternalKeys)
+		if opts.InternalMax != 0 {
+			if opts.InternalMax < 3 || opts.InternalMax > maxInternalKeys {
+				return nil, fmt.Errorf("storage: InternalMax %d out of range [3, %d]", opts.InternalMax, maxInternalKeys)
+			}
+			bt.internalMax = opts.InternalMax
 		}
-		bt.leafMax, bt.internalMax = opts.LeafMax, opts.InternalMax
+		bt.dups = opts.Duplicates
 	}
 
 	meta, err := bp.NewPage()
@@ -99,6 +119,7 @@ func loadBTree(bp *BufferPool) (*BTree, error) {
 		root:        PageID(binary.LittleEndian.Uint32(buf[4:8])),
 		leafMax:     int(binary.LittleEndian.Uint16(buf[8:10])),
 		internalMax: int(binary.LittleEndian.Uint16(buf[10:12])),
+		dups:        buf[12] == 1,
 	}
 	magic := binary.LittleEndian.Uint32(buf[0:4])
 	if err := bp.UnpinPage(metaPageID, false); err != nil {
@@ -130,6 +151,10 @@ func (bt *BTree) setRoot(id PageID) error {
 	binary.LittleEndian.PutUint32(buf[4:8], uint32(id))
 	binary.LittleEndian.PutUint16(buf[8:10], uint16(bt.leafMax))
 	binary.LittleEndian.PutUint16(buf[10:12], uint16(bt.internalMax))
+	buf[12] = 0
+	if bt.dups {
+		buf[12] = 1
+	}
 	if err := bt.bp.UnpinPage(metaPageID, true); err != nil {
 		return err
 	}
@@ -138,17 +163,26 @@ func (bt *BTree) setRoot(id PageID) error {
 	return nil
 }
 
-// Search returns the RID stored under key.
+// Search returns the RID stored under key (with Duplicates, the entry with
+// the smallest RID).
 func (bt *BTree) Search(key int64) (RID, bool, error) {
-	leaf, err := bt.findLeaf(key)
-	if err != nil {
-		return RID{}, false, err
-	}
-	i := lowerBound(leaf.keys, key)
-	if i < len(leaf.keys) && leaf.keys[i] == key {
-		return leaf.rids[i], true, nil
-	}
-	return RID{}, false, nil
+	var rid RID
+	found := false
+	err := bt.RangeScan(key, key, func(_ int64, r RID) bool {
+		rid, found = r, true
+		return false
+	})
+	return rid, found, err
+}
+
+// SearchAll returns every RID stored under key, in RID order.
+func (bt *BTree) SearchAll(key int64) ([]RID, error) {
+	var out []RID
+	err := bt.RangeScan(key, key, func(_ int64, r RID) bool {
+		out = append(out, r)
+		return true
+	})
+	return out, err
 }
 
 // RangeScan calls fn for every key in [lo, hi] in ascending order, stopping
@@ -157,11 +191,11 @@ func (bt *BTree) RangeScan(lo, hi int64, fn func(key int64, rid RID) bool) error
 	if lo > hi {
 		return nil
 	}
-	leaf, err := bt.findLeaf(lo)
+	leaf, err := bt.findLeaf(lo, RID{})
 	if err != nil {
 		return err
 	}
-	for i := lowerBound(leaf.keys, lo); ; i = 0 {
+	for i := lowerBound(leaf, lo, RID{}); ; i = 0 {
 		for ; i < len(leaf.keys); i++ {
 			if leaf.keys[i] > hi || !fn(leaf.keys[i], leaf.rids[i]) {
 				return nil
@@ -176,17 +210,26 @@ func (bt *BTree) RangeScan(lo, hi int64, fn func(key int64, rid RID) bool) error
 	}
 }
 
-// findLeaf descends from the root to the leaf whose range contains key.
-func (bt *BTree) findLeaf(key int64) (*node, error) {
+// findLeaf descends from the root to the leaf whose range contains the
+// entry (key, rid). The first entry >= it may still be in a later leaf.
+func (bt *BTree) findLeaf(key int64, rid RID) (*node, error) {
 	n, err := bt.readNode(bt.root)
 	for err == nil && !n.leaf {
-		n, err = bt.readNode(n.children[childIndex(n.keys, key)])
+		n, err = bt.readNode(n.children[childIndex(n, key, rid)])
 	}
 	return n, err
 }
 
-// Insert adds key -> rid. It returns ErrDuplicateKey if key already exists.
+// Insert adds key -> rid. It returns ErrDuplicateKey if the entry already
+// exists, or, without Duplicates, if key already has an entry.
 func (bt *BTree) Insert(key int64, rid RID) error {
+	if !bt.dups {
+		if _, found, err := bt.Search(key); err != nil {
+			return err
+		} else if found {
+			return fmt.Errorf("%w: %d", ErrDuplicateKey, key)
+		}
+	}
 	split, err := bt.insert(bt.root, key, rid)
 	if err != nil || split == nil {
 		return err
@@ -194,6 +237,7 @@ func (bt *BTree) Insert(key int64, rid RID) error {
 	// The root split: grow the tree by one level with a new root above it.
 	newRoot, err := bt.allocNode(&node{
 		keys:     []int64{split.key},
+		rids:     []RID{split.rid},
 		children: []PageID{bt.root, split.right},
 	})
 	if err != nil {
@@ -206,6 +250,7 @@ func (bt *BTree) Insert(key int64, rid RID) error {
 // child from its new right sibling.
 type splitResult struct {
 	key   int64
+	rid   RID
 	right PageID
 }
 
@@ -216,9 +261,9 @@ func (bt *BTree) insert(id PageID, key int64, rid RID) (*splitResult, error) {
 	}
 
 	if n.leaf {
-		i := lowerBound(n.keys, key)
-		if i < len(n.keys) && n.keys[i] == key {
-			return nil, fmt.Errorf("%w: %d", ErrDuplicateKey, key)
+		i := lowerBound(n, key, rid)
+		if i < len(n.keys) && n.keys[i] == key && n.rids[i] == rid {
+			return nil, fmt.Errorf("%w: %d at %v", ErrDuplicateKey, key, rid)
 		}
 		n.keys = insertAt(n.keys, i, key)
 		n.rids = insertAt(n.rids, i, rid)
@@ -243,15 +288,16 @@ func (bt *BTree) insert(id PageID, key int64, rid RID) (*splitResult, error) {
 			return nil, err
 		}
 		bt.tel.Emit(telemetry.BTreeSplit, uint32(id), SplitLeaf)
-		return &splitResult{key: right.keys[0], right: rightID}, nil
+		return &splitResult{key: right.keys[0], rid: right.rids[0], right: rightID}, nil
 	}
 
-	i := childIndex(n.keys, key)
+	i := childIndex(n, key, rid)
 	split, err := bt.insert(n.children[i], key, rid)
 	if err != nil || split == nil {
 		return nil, err
 	}
 	n.keys = insertAt(n.keys, i, split.key)
+	n.rids = insertAt(n.rids, i, split.rid)
 	n.children = insertAt(n.children, i+1, split.right)
 	if len(n.keys) <= bt.internalMax {
 		return nil, bt.writeNode(id, n)
@@ -259,9 +305,10 @@ func (bt *BTree) insert(id PageID, key int64, rid RID) (*splitResult, error) {
 	// Internal split: the middle key moves up to the parent and is removed
 	// here, since a separator only needs to exist in one place.
 	mid := len(n.keys) / 2
-	up := n.keys[mid]
+	up, upRID := n.keys[mid], n.rids[mid]
 	right := &node{
 		keys:     append([]int64(nil), n.keys[mid+1:]...),
+		rids:     append([]RID(nil), n.rids[mid+1:]...),
 		children: append([]PageID(nil), n.children[mid+1:]...),
 		next:     InvalidPageID,
 	}
@@ -269,18 +316,32 @@ func (bt *BTree) insert(id PageID, key int64, rid RID) (*splitResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	n.keys, n.children = n.keys[:mid], n.children[:mid+1]
+	n.keys, n.rids, n.children = n.keys[:mid], n.rids[:mid], n.children[:mid+1]
 	if err := bt.writeNode(id, n); err != nil {
 		return nil, err
 	}
 	bt.tel.Emit(telemetry.BTreeSplit, uint32(id), SplitInternal)
-	return &splitResult{key: up, right: rightID}, nil
+	return &splitResult{key: up, rid: upRID, right: rightID}, nil
 }
 
-// Delete removes key, rebalancing underfull nodes by borrowing from or merging
-// with a sibling. It returns ErrKeyNotFound if key is absent.
+// Delete removes key's entry (with Duplicates, the one with the smallest
+// RID). It returns ErrKeyNotFound if key is absent.
 func (bt *BTree) Delete(key int64) error {
-	if _, err := bt.delete(bt.root, key); err != nil {
+	rid, found, err := bt.Search(key)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: %d", ErrKeyNotFound, key)
+	}
+	return bt.DeleteEntry(key, rid)
+}
+
+// DeleteEntry removes the entry (key, rid), rebalancing underfull nodes by
+// borrowing from or merging with a sibling. It returns ErrKeyNotFound if the
+// entry is absent.
+func (bt *BTree) DeleteEntry(key int64, rid RID) error {
+	if _, err := bt.delete(bt.root, key, rid); err != nil {
 		return err
 	}
 	// A merge may have taken the root's last separator: the root then has a
@@ -297,24 +358,24 @@ func (bt *BTree) Delete(key int64) error {
 
 // delete removes key from the subtree at id and reports whether that node is
 // now below minimum occupancy. The caller (its parent) fixes the underflow.
-func (bt *BTree) delete(id PageID, key int64) (underflow bool, err error) {
+func (bt *BTree) delete(id PageID, key int64, rid RID) (underflow bool, err error) {
 	n, err := bt.readNode(id)
 	if err != nil {
 		return false, err
 	}
 
 	if n.leaf {
-		i := lowerBound(n.keys, key)
-		if i == len(n.keys) || n.keys[i] != key {
-			return false, fmt.Errorf("%w: %d", ErrKeyNotFound, key)
+		i := lowerBound(n, key, rid)
+		if i == len(n.keys) || n.keys[i] != key || n.rids[i] != rid {
+			return false, fmt.Errorf("%w: %d at %v", ErrKeyNotFound, key, rid)
 		}
 		n.keys = removeAt(n.keys, i)
 		n.rids = removeAt(n.rids, i)
 		return len(n.keys) < bt.minKeys(n), bt.writeNode(id, n)
 	}
 
-	i := childIndex(n.keys, key)
-	childUnder, err := bt.delete(n.children[i], key)
+	i := childIndex(n, key, rid)
+	childUnder, err := bt.delete(n.children[i], key, rid)
 	if err != nil || !childUnder {
 		return false, err
 	}
@@ -373,15 +434,17 @@ func (bt *BTree) rebalance(parent *node, i int) error {
 	// Both siblings are at the minimum: merge with one of them. The emptied
 	// right-hand page is dropped from the tree (not yet recycled).
 	if left != nil {
-		mergeInto(left, child, parent.keys[i-1])
+		mergeInto(left, child, parent.keys[i-1], parent.rids[i-1])
 		bt.tel.Emit(telemetry.BTreeMerge, uint32(leftID), int64(childID))
 		parent.keys = removeAt(parent.keys, i-1)
+		parent.rids = removeAt(parent.rids, i-1)
 		parent.children = removeAt(parent.children, i)
 		return bt.writeNode(leftID, left)
 	}
-	mergeInto(child, right, parent.keys[i])
+	mergeInto(child, right, parent.keys[i], parent.rids[i])
 	bt.tel.Emit(telemetry.BTreeMerge, uint32(childID), int64(rightID))
 	parent.keys = removeAt(parent.keys, i)
+	parent.rids = removeAt(parent.rids, i)
 	parent.children = removeAt(parent.children, i+1)
 	return bt.writeNode(childID, child)
 }
@@ -393,15 +456,16 @@ func borrowFromLeft(parent *node, i int, left, child *node) {
 		child.keys = insertAt(child.keys, 0, left.keys[last])
 		child.rids = insertAt(child.rids, 0, left.rids[last])
 		left.keys, left.rids = left.keys[:last], left.rids[:last]
-		parent.keys[i-1] = child.keys[0]
+		parent.keys[i-1], parent.rids[i-1] = child.keys[0], child.rids[0]
 		return
 	}
 	// Rotate right through the parent: the separator comes down into child,
 	// the left sibling's last key goes up to replace it.
 	child.keys = insertAt(child.keys, 0, parent.keys[i-1])
+	child.rids = insertAt(child.rids, 0, parent.rids[i-1])
 	child.children = insertAt(child.children, 0, left.children[last+1])
-	parent.keys[i-1] = left.keys[last]
-	left.keys, left.children = left.keys[:last], left.children[:last+1]
+	parent.keys[i-1], parent.rids[i-1] = left.keys[last], left.rids[last]
+	left.keys, left.rids, left.children = left.keys[:last], left.rids[:last], left.children[:last+1]
 }
 
 // borrowFromRight moves the right sibling's first entry into child.
@@ -410,19 +474,20 @@ func borrowFromRight(parent *node, i int, child, right *node) {
 		child.keys = append(child.keys, right.keys[0])
 		child.rids = append(child.rids, right.rids[0])
 		right.keys, right.rids = removeAt(right.keys, 0), removeAt(right.rids, 0)
-		parent.keys[i] = right.keys[0]
+		parent.keys[i], parent.rids[i] = right.keys[0], right.rids[0]
 		return
 	}
 	// Rotate left through the parent.
 	child.keys = append(child.keys, parent.keys[i])
+	child.rids = append(child.rids, parent.rids[i])
 	child.children = append(child.children, right.children[0])
-	parent.keys[i] = right.keys[0]
-	right.keys, right.children = removeAt(right.keys, 0), removeAt(right.children, 0)
+	parent.keys[i], parent.rids[i] = right.keys[0], right.rids[0]
+	right.keys, right.rids, right.children = removeAt(right.keys, 0), removeAt(right.rids, 0), removeAt(right.children, 0)
 }
 
 // mergeInto appends right's entries to left. For internal nodes the parent's
 // separator comes down between them; for leaves it is simply dropped.
-func mergeInto(left, right *node, sep int64) {
+func mergeInto(left, right *node, sep int64, sepRID RID) {
 	if left.leaf {
 		left.keys = append(left.keys, right.keys...)
 		left.rids = append(left.rids, right.rids...)
@@ -430,6 +495,7 @@ func mergeInto(left, right *node, sep int64) {
 		return
 	}
 	left.keys = append(append(left.keys, sep), right.keys...)
+	left.rids = append(append(left.rids, sepRID), right.rids...)
 	left.children = append(left.children, right.children...)
 }
 
@@ -475,15 +541,26 @@ func (bt *BTree) allocNode(n *node) (PageID, error) {
 	return p.ID(), bt.bp.UnpinPage(p.ID(), true)
 }
 
-// lowerBound returns the first index whose key is >= key.
-func lowerBound(keys []int64, key int64) int {
-	return sort.Search(len(keys), func(i int) bool { return keys[i] >= key })
+// entryLess orders entries by key, then RID.
+func entryLess(k1 int64, r1 RID, k2 int64, r2 RID) bool {
+	if k1 != k2 {
+		return k1 < k2
+	}
+	if r1.Page != r2.Page {
+		return r1.Page < r2.Page
+	}
+	return r1.Slot < r2.Slot
 }
 
-// childIndex returns which child of an internal node covers key: the first
-// separator greater than key bounds it from above.
-func childIndex(keys []int64, key int64) int {
-	return sort.Search(len(keys), func(i int) bool { return keys[i] > key })
+// lowerBound returns the first index of n whose entry is >= (key, rid).
+func lowerBound(n *node, key int64, rid RID) int {
+	return sort.Search(len(n.keys), func(i int) bool { return !entryLess(n.keys[i], n.rids[i], key, rid) })
+}
+
+// childIndex returns which child of an internal node covers (key, rid): the
+// first separator greater than it bounds it from above.
+func childIndex(n *node, key int64, rid RID) int {
+	return sort.Search(len(n.keys), func(i int) bool { return entryLess(key, rid, n.keys[i], n.rids[i]) })
 }
 
 func insertAt[T any](s []T, i int, v T) []T {

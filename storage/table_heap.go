@@ -10,12 +10,12 @@ const (
 	tableHeapMagic uint32 = 0x48454150 // "HEAP"
 	heapMetaPageID PageID = 0
 
-	// heapPageHeaderSize is the next-page pointer in front of each data
-	// page's slotted area.
-	heapPageHeaderSize = 4
+	// heapPageHeaderSize is the pageLSN and next-page pointer in front of
+	// each data page's slotted area.
+	heapPageHeaderSize = pageLSNSize + 4
 
 	// MaxHeapTupleSize is the largest tuple a TableHeap can store: one that
-	// fills an empty data page after its next-page pointer.
+	// fills an empty data page after its header.
 	MaxHeapTupleSize = MaxTupleSize - heapPageHeaderSize
 )
 
@@ -24,108 +24,190 @@ var ErrCorruptTableHeap = errors.New("storage: corrupt table heap")
 // TableHeap stores a table's tuples as a singly linked chain of slotted
 // pages in its own file, accessed through a BufferPool.
 //
-// Page 0 is a meta page (magic | first data page | last data page). Every
-// other page is a data page:
+// Page 0 is a meta page; every other page is a data page:
 //
-//	[0:4)  next data page, or InvalidPageID for the last one
-//	[4:)   SlottedPage area
+//	meta: [0:8) pageLSN | [8:12) magic | [12:16) first | [16:20) last
+//	data: [0:8) pageLSN | [8:12) next data page or InvalidPageID | [12:) SlottedPage
 //
 // A tuple's RID is (data page, slot). Inserts only ever go to the last page,
 // so space freed by deletes on earlier pages is not reused and a
 // delete-heavy table keeps growing; a free-space map would fix that later.
 //
-// Like SlottedPage, a deleted slot may be reused by a later insert on the
-// same page, so a stale RID can end up naming a different tuple. Nothing
-// holds RIDs across deletes yet; secondary indexes and MVCC will have to.
+// With a Logger (OpenTableHeapLogged), every change is logged as a
+// physiological LogRecord and the changed pages are stamped with its LSN,
+// and the buffer pool flushes the log up to a page's LSN before writing the
+// page (the WAL rule). Without one, pageLSNs stay 0.
 //
-// Not safe for concurrent use (Phase 3), and crash consistency waits for the
-// WAL (Phase 4). Every page access pins the page only for the duration of the
-// call, so the heap never holds a pin between calls, even on error paths.
+// Not safe for concurrent use: callers serialize access (execution holds a
+// per-table latch). Every page access pins the page only for the duration of
+// the call, so the heap never holds a pin between calls, even on errors.
 type TableHeap struct {
 	bp    *BufferPool
 	first PageID
 	last  PageID
+	log   Logger // nil: no write-ahead logging
+	file  string // name in log records
 }
 
-// OpenTableHeap opens the heap stored in bp's file, creating an empty heap
-// (meta page plus one empty data page) if the file is empty.
+// OpenTableHeap opens the heap stored in bp's file without logging,
+// creating an empty heap (meta page plus one data page) if the file is
+// empty.
 func OpenTableHeap(bp *BufferPool) (*TableHeap, error) {
-	if bp.dm.NumPages() > 0 {
-		return loadTableHeap(bp)
-	}
+	return OpenTableHeapLogged(bp, nil, "")
+}
 
-	meta, err := bp.NewPage()
+// OpenTableHeapLogged opens the heap with write-ahead logging to l; file is
+// the name recovery will use to find this heap's file again. It installs the
+// WAL rule on bp, so bp must serve only this heap.
+func OpenTableHeapLogged(bp *BufferPool, l Logger, file string) (*TableHeap, error) {
+	if bp.Size() < 3 {
+		return nil, fmt.Errorf("storage: a table heap needs a buffer pool of at least 3 frames, got %d", bp.Size())
+	}
+	if l != nil {
+		bp.SetBeforeWrite(func(data []byte) error { return l.FlushUpTo(PageLSN(data)) })
+	}
+	if bp.dm.NumPages() > 0 {
+		th, err := loadTableHeap(bp)
+		if th != nil {
+			th.log, th.file = l, file
+			return th, nil
+		}
+		if !errors.Is(err, errHeapUninitialized) {
+			return nil, err
+		}
+		// The pages were allocated but the heap was never initialized: a
+		// crash hit between allocation and the (unflushed) HeapInit
+		// record. Nothing can refer to it yet, so initialize it now.
+	}
+	return createHeap(bp, l, file)
+}
+
+// createHeap formats pages 0 (meta) and 1 (first data page), allocating
+// them if needed, and logs and flushes HeapInit at once: a heap whose
+// creation is lost in a crash must not leave pages behind that look like a
+// heap but are not one.
+func createHeap(bp *BufferPool, l Logger, file string) (*TableHeap, error) {
+	th := &TableHeap{bp: bp, first: 1, last: 1, log: l, file: file}
+	var pages [2]*Page
+	for i := range pages {
+		var p *Page
+		var err error
+		if PageID(bp.dm.NumPages()) > PageID(i) {
+			p, err = bp.FetchPage(PageID(i))
+		} else {
+			p, err = bp.NewPage()
+		}
+		if err == nil && p.ID() != PageID(i) {
+			bp.UnpinPage(p.ID(), false)
+			err = fmt.Errorf("storage: new heap page allocated at %d, want %d", p.ID(), i)
+		}
+		if err != nil {
+			for _, q := range pages[:i] {
+				bp.UnpinPage(q.ID(), false)
+			}
+			return nil, err
+		}
+		pages[i] = p
+	}
+	meta, data := pages[0], pages[1]
+	writeHeapMeta(meta.Data(), 1, 1)
+	initHeapDataPage(data.Data())
+	lsn, err := th.logChange(&LogRecord{Kind: LogHeapInit}, ref(meta), ref(data))
+	if err == nil && l != nil {
+		err = l.FlushUpTo(lsn)
+	}
+	for _, p := range pages {
+		if uerr := bp.UnpinPage(p.ID(), true); err == nil {
+			err = uerr
+		}
+	}
 	if err != nil {
-		return nil, err
-	}
-	if err := bp.UnpinPage(meta.ID(), false); err != nil {
-		return nil, err
-	}
-	if meta.ID() != heapMetaPageID {
-		return nil, fmt.Errorf("storage: heap meta page allocated at %d, want %d", meta.ID(), heapMetaPageID)
-	}
-	first, err := newHeapPage(bp)
-	if err != nil {
-		return nil, err
-	}
-	th := &TableHeap{bp: bp, first: first, last: first}
-	if err := th.writeMeta(); err != nil {
 		return nil, err
 	}
 	return th, nil
 }
+
+var errHeapUninitialized = errors.New("storage: heap file not initialized")
 
 func loadTableHeap(bp *BufferPool) (*TableHeap, error) {
 	meta, err := bp.FetchPage(heapMetaPageID)
 	if err != nil {
 		return nil, err
 	}
-	buf := meta.Data()
-	magic := binary.LittleEndian.Uint32(buf[0:4])
-	th := &TableHeap{
-		bp:    bp,
-		first: PageID(binary.LittleEndian.Uint32(buf[4:8])),
-		last:  PageID(binary.LittleEndian.Uint32(buf[8:12])),
-	}
+	magic := binary.LittleEndian.Uint32(meta.Data()[8:12])
+	first, last := readHeapMeta(meta.Data())
+	lsn := PageLSN(meta.Data())
 	if err := bp.UnpinPage(heapMetaPageID, false); err != nil {
 		return nil, err
+	}
+	if magic == 0 && lsn == 0 && first == 0 && last == 0 {
+		return nil, errHeapUninitialized
 	}
 	if magic != tableHeapMagic {
 		return nil, fmt.Errorf("%w: bad meta page magic", ErrCorruptTableHeap)
 	}
-	return th, nil
+	return &TableHeap{bp: bp, first: first, last: last}, nil
 }
 
-func (th *TableHeap) writeMeta() error {
-	meta, err := th.bp.FetchPage(heapMetaPageID)
-	if err != nil {
-		return err
-	}
-	buf := meta.Data()
-	binary.LittleEndian.PutUint32(buf[0:4], tableHeapMagic)
-	binary.LittleEndian.PutUint32(buf[4:8], uint32(th.first))
-	binary.LittleEndian.PutUint32(buf[8:12], uint32(th.last))
-	return th.bp.UnpinPage(heapMetaPageID, true)
+func writeHeapMeta(buf []byte, first, last PageID) {
+	binary.LittleEndian.PutUint32(buf[8:12], tableHeapMagic)
+	binary.LittleEndian.PutUint32(buf[12:16], uint32(first))
+	binary.LittleEndian.PutUint32(buf[16:20], uint32(last))
 }
 
-// newHeapPage allocates and formats an empty data page at the end of the
-// chain-to-be. The caller links it in.
-func newHeapPage(bp *BufferPool) (PageID, error) {
-	p, err := bp.NewPage()
-	if err != nil {
-		return InvalidPageID, err
-	}
-	setNextHeapPage(p.Data(), InvalidPageID)
-	InitSlottedPage(p.Data()[heapPageHeaderSize:])
-	return p.ID(), bp.UnpinPage(p.ID(), true)
+func readHeapMeta(buf []byte) (first, last PageID) {
+	return PageID(binary.LittleEndian.Uint32(buf[12:16])), PageID(binary.LittleEndian.Uint32(buf[16:20]))
 }
+
+func initHeapDataPage(buf []byte) {
+	setNextHeapPage(buf, InvalidPageID)
+	InitSlottedPage(buf[heapPageHeaderSize:])
+}
+
+// logChange appends r for this heap, stamps its LSN on every changed page
+// (which must still be pinned) and offers each page to the log for a full
+// page image. A no-op returning 0 without a logger.
+func (th *TableHeap) logChange(r *LogRecord, pages ...pageRef) (LSN, error) {
+	if th.log == nil {
+		return 0, nil
+	}
+	r.File = th.file
+	lsn, err := th.log.Append(r)
+	if err != nil {
+		return 0, err
+	}
+	for _, p := range pages {
+		setPageLSN(p.buf, lsn)
+	}
+	for _, p := range pages {
+		img, err := th.log.PageImage(th.file, p.id, p.buf)
+		if err != nil {
+			return 0, err
+		}
+		if img > 0 {
+			setPageLSN(p.buf, img)
+			if img > lsn {
+				lsn = img
+			}
+		}
+	}
+	return lsn, nil
+}
+
+// pageRef names a pinned page buffer for logChange.
+type pageRef struct {
+	id  PageID
+	buf []byte
+}
+
+func ref(p *Page) pageRef { return pageRef{p.ID(), p.Data()} }
 
 func nextHeapPage(buf []byte) PageID {
-	return PageID(binary.LittleEndian.Uint32(buf[0:heapPageHeaderSize]))
+	return PageID(binary.LittleEndian.Uint32(buf[pageLSNSize:heapPageHeaderSize]))
 }
 
 func setNextHeapPage(buf []byte, id PageID) {
-	binary.LittleEndian.PutUint32(buf[0:heapPageHeaderSize], uint32(id))
+	binary.LittleEndian.PutUint32(buf[pageLSNSize:heapPageHeaderSize], uint32(id))
 }
 
 // withDataPage pins data page id, hands its slotted area to fn and unpins it,
@@ -149,43 +231,69 @@ func (th *TableHeap) withDataPage(id PageID, fn func(buf []byte, sp *SlottedPage
 	return err
 }
 
-// Insert stores a copy of tuple and returns its RID.
-func (th *TableHeap) Insert(tuple []byte) (RID, error) {
+// Insert stores a copy of tuple without a transaction (txn 0) and returns
+// its RID.
+func (th *TableHeap) Insert(tuple []byte) (RID, error) { return th.InsertTxn(0, tuple) }
+
+// InsertTxn stores a copy of tuple on behalf of txn and returns its RID.
+func (th *TableHeap) InsertTxn(txn uint64, tuple []byte) (RID, error) {
 	if len(tuple) > MaxHeapTupleSize {
 		return RID{}, fmt.Errorf("%w: %d > %d", ErrTupleTooLarge, len(tuple), MaxHeapTupleSize)
 	}
 
-	rid, fits, err := th.insertInto(th.last, tuple)
+	rid, fits, err := th.insertInto(txn, th.last, tuple)
 	if err != nil || fits {
 		return rid, err
 	}
-
-	// Last page is full: append a new page and link it before inserting,
-	// so the tuple is never on a page the chain cannot reach.
-	id, err := newHeapPage(th.bp)
+	id, err := th.appendPage()
 	if err != nil {
 		return RID{}, err
 	}
-	if err := th.withDataPage(th.last, func(buf []byte, _ *SlottedPage) (bool, error) {
-		setNextHeapPage(buf, id)
-		return true, nil
-	}); err != nil {
-		return RID{}, err
-	}
-	th.last = id
-	if err := th.writeMeta(); err != nil {
-		return RID{}, err
-	}
-
-	rid, fits, err = th.insertInto(id, tuple)
+	rid, fits, err = th.insertInto(txn, id, tuple)
 	if err == nil && !fits {
 		err = fmt.Errorf("%w: %d-byte tuple does not fit an empty page", ErrPageFull, len(tuple))
 	}
 	return rid, err
 }
 
-func (th *TableHeap) insertInto(id PageID, tuple []byte) (rid RID, fits bool, err error) {
-	err = th.withDataPage(id, func(_ []byte, sp *SlottedPage) (bool, error) {
+// appendPage adds an empty data page after the last one. The new page, the
+// old last page's next pointer and the meta page's last pointer change
+// under one log record, so recovery redoes all three or none is missing.
+func (th *TableHeap) appendPage() (PageID, error) {
+	np, err := th.bp.NewPage()
+	if err != nil {
+		return InvalidPageID, err
+	}
+	prevP, err := th.bp.FetchPage(th.last)
+	if err != nil {
+		th.bp.UnpinPage(np.ID(), false)
+		return InvalidPageID, err
+	}
+	meta, err := th.bp.FetchPage(heapMetaPageID)
+	if err != nil {
+		th.bp.UnpinPage(np.ID(), false)
+		th.bp.UnpinPage(prevP.ID(), false)
+		return InvalidPageID, err
+	}
+	id, prev := np.ID(), prevP.ID()
+	initHeapDataPage(np.Data())
+	setNextHeapPage(prevP.Data(), id)
+	writeHeapMeta(meta.Data(), th.first, id)
+	_, err = th.logChange(&LogRecord{Kind: LogHeapNewPage, Page: id, Prev: prev}, ref(np), ref(prevP), ref(meta))
+	for _, pid := range []PageID{id, prev, heapMetaPageID} {
+		if uerr := th.bp.UnpinPage(pid, true); err == nil {
+			err = uerr
+		}
+	}
+	if err != nil {
+		return InvalidPageID, err
+	}
+	th.last = id
+	return id, nil
+}
+
+func (th *TableHeap) insertInto(txn uint64, id PageID, tuple []byte) (rid RID, fits bool, err error) {
+	err = th.withDataPage(id, func(buf []byte, sp *SlottedPage) (bool, error) {
 		if !sp.CanInsert(len(tuple)) {
 			return false, nil
 		}
@@ -194,7 +302,8 @@ func (th *TableHeap) insertInto(id PageID, tuple []byte) (rid RID, fits bool, er
 			return false, err
 		}
 		rid, fits = RID{Page: id, Slot: slot}, true
-		return true, nil
+		_, err = th.logChange(&LogRecord{Kind: LogHeapInsert, Txn: txn, Page: id, Slot: slot, New: tuple}, pageRef{id, buf})
+		return true, err
 	})
 	return rid, fits, err
 }
@@ -211,25 +320,41 @@ func (th *TableHeap) Get(rid RID) ([]byte, error) {
 	return out, err
 }
 
-// Delete removes the tuple at rid. It returns ErrSlotNotFound if there is no
-// live tuple there.
-func (th *TableHeap) Delete(rid RID) error {
-	return th.withDataPage(rid.Page, func(_ []byte, sp *SlottedPage) (bool, error) {
+// Delete removes the tuple at rid without a transaction (txn 0). It
+// returns ErrSlotNotFound if there is no live tuple there.
+func (th *TableHeap) Delete(rid RID) error { return th.DeleteTxn(0, rid) }
+
+// DeleteTxn removes the tuple at rid on behalf of txn.
+func (th *TableHeap) DeleteTxn(txn uint64, rid RID) error {
+	return th.withDataPage(rid.Page, func(buf []byte, sp *SlottedPage) (bool, error) {
+		old, err := sp.Get(rid.Slot)
+		if err != nil {
+			return false, err
+		}
 		if err := sp.Delete(rid.Slot); err != nil {
 			return false, err
 		}
-		return true, nil
+		_, err = th.logChange(&LogRecord{Kind: LogHeapDelete, Txn: txn, Page: rid.Page, Slot: rid.Slot, Old: old}, pageRef{rid.Page, buf})
+		return true, err
 	})
 }
 
 // Overwrite replaces the tuple at rid in place with data of the same length
-// (ErrTupleSizeChanged otherwise), keeping its RID.
-func (th *TableHeap) Overwrite(rid RID, data []byte) error {
-	return th.withDataPage(rid.Page, func(_ []byte, sp *SlottedPage) (bool, error) {
+// (ErrTupleSizeChanged otherwise), keeping its RID, without a transaction.
+func (th *TableHeap) Overwrite(rid RID, data []byte) error { return th.OverwriteTxn(0, rid, data) }
+
+// OverwriteTxn is Overwrite on behalf of txn.
+func (th *TableHeap) OverwriteTxn(txn uint64, rid RID, data []byte) error {
+	return th.withDataPage(rid.Page, func(buf []byte, sp *SlottedPage) (bool, error) {
+		old, err := sp.Get(rid.Slot)
+		if err != nil {
+			return false, err
+		}
 		if err := sp.Overwrite(rid.Slot, data); err != nil {
 			return false, err
 		}
-		return true, nil
+		_, err = th.logChange(&LogRecord{Kind: LogHeapOverwrite, Txn: txn, Page: rid.Page, Slot: rid.Slot, Old: old, New: data}, pageRef{rid.Page, buf})
+		return true, err
 	})
 }
 

@@ -21,6 +21,11 @@ const (
 	BTreeMerge                      // Page absorbed sibling Arg, which left the tree
 	BTreeBorrow                     // Page took one entry from sibling Arg
 	BTreeRootChange                 // root became Page; Arg is the old root
+	TxnBegin                        // transaction Arg began
+	TxnCommit                       // a transaction committed; Arg is its CSN
+	TxnAbort                        // transaction Arg aborted
+	WALFlush                        // a group flush made Arg bytes durable
+	Checkpoint                      // dirty pages flushed and the log emptied
 )
 
 var kindNames = [...]string{
@@ -32,6 +37,11 @@ var kindNames = [...]string{
 	BTreeMerge:      "BTreeMerge",
 	BTreeBorrow:     "BTreeBorrow",
 	BTreeRootChange: "BTreeRootChange",
+	TxnBegin:        "TxnBegin",
+	TxnCommit:       "TxnCommit",
+	TxnAbort:        "TxnAbort",
+	WALFlush:        "WALFlush",
+	Checkpoint:      "Checkpoint",
 }
 
 func (k Kind) String() string {

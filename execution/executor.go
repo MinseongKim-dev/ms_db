@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"sort"
 
-	"github.com/MinseongKim-dev/ms_db/transaction"
+	"github.com/MinseongKim-dev/ms_db/execution/sql"
 )
 
 // Executor is a Volcano-style iterator. Init (re)starts it from the
@@ -13,8 +13,8 @@ import (
 //
 // Executors never hold a buffer-pool pin between calls (SeqScan relies on
 // storage.TableIterator for that), so abandoning a plan midway leaks no
-// frame. Transaction locks taken in Init are held until the transaction
-// ends (strict 2PL), not until the executor finishes.
+// frame, and readers take no locks (MVCC), so there is nothing else to
+// release.
 type Executor interface {
 	Schema() *Schema
 	Init() error
@@ -44,37 +44,61 @@ func Collect(e Executor) ([]Tuple, error) {
 type seqScan struct {
 	table  *TableInfo
 	schema *Schema
-	tx     *Tx // nil: no locking (executor tests)
-	it     *rowIter
+	rc     *readCtx // nil: frozen rows only (executor tests)
+	it     rowSource
+	// where, if set, lets Init read through an index instead of the whole
+	// heap (an index scan). The caller still filters every row with it.
+	where sql.Expr
+	alias string
 }
 
-// NewSeqScan scans every live row of table; alias qualifies its columns.
-// It takes no transaction locks; the planner uses newTxnSeqScan.
+// NewSeqScan scans the frozen (non-transactional) rows of table; alias
+// qualifies its columns. The planner uses newTxnSeqScan.
 func NewSeqScan(table *TableInfo, alias string) Executor {
 	return newTxnSeqScan(nil, table, alias)
 }
 
-// newTxnSeqScan scans under tx, taking a table-level S lock in Init. A
-// whole-table S lock (rather than S locks on the rows read) is what keeps
-// the scan free of phantoms: an INSERT needs IX on the table, which S
-// blocks until this transaction ends.
-func newTxnSeqScan(tx *Tx, table *TableInfo, alias string) Executor {
+// newTxnSeqScan scans the versions visible in rc's snapshot. In Init it
+// records a table-level SSI read, so a concurrent writer of any row of the
+// table, including an insert (a phantom), forms a rw-dependency.
+func newTxnSeqScan(rc *readCtx, table *TableInfo, alias string) Executor {
 	cols := append([]Column(nil), table.Schema.Columns...)
 	for i := range cols {
 		cols[i].Table = alias
 	}
-	return &seqScan{table: table, schema: NewSchema(cols...), tx: tx}
+	return &seqScan{table: table, schema: NewSchema(cols...), rc: rc, alias: alias}
+}
+
+// newTxnScan is newTxnSeqScan that may use an index matching where. It
+// records the same table-level SSI read: the index only narrows which
+// versions are fetched.
+func newTxnScan(rc *readCtx, table *TableInfo, alias string, where sql.Expr) Executor {
+	s := newTxnSeqScan(rc, table, alias).(*seqScan)
+	s.where = where
+	return s
+}
+
+// AccessPath describes how a scan reads its table, for EXPLAIN-style tests
+// and observers: "seq" or "index <name> [lo, hi]".
+func (s *seqScan) AccessPath() string {
+	if r, ok := chooseIndex(s.table, s.alias, s.where); ok {
+		return fmt.Sprintf("index %s [%d, %d]", r.ix.Name, r.lo, r.hi)
+	}
+	return "seq"
 }
 
 func (s *seqScan) Schema() *Schema { return s.schema }
 func (s *seqScan) Init() error {
-	if s.tx != nil {
-		if err := s.tx.lock(transaction.TableResource(s.table.Name), transaction.S); err != nil {
+	var vis visibility
+	if s.rc != nil {
+		if err := s.rc.onRead(s.table.Name); err != nil {
 			return err
 		}
+		vis = s.rc.visible
 	}
-	s.it = s.table.rows()
-	return nil
+	it, err := s.table.source(vis, s.alias, s.where)
+	s.it = it
+	return err
 }
 func (s *seqScan) Next() (Tuple, bool, error) {
 	if s.it == nil {

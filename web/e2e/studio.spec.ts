@@ -67,3 +67,47 @@ test('no uncaught page errors while the engine churns', async ({ page }) => {
   expect(errors).toEqual([])
   await expect(page.getByTestId('zone-error')).toHaveCount(0)
 })
+
+test('SQL console runs real SQL in a session and shows the access path', async ({ page }) => {
+  await page.request.post('/api/workload', { data: { op: 'insert_range', from: 1, to: 100 } })
+  const input = page.getByTestId('console-input')
+  const run = async (sql: string) => {
+    await input.fill(sql)
+    await page.getByTestId('console-run').click()
+  }
+
+  await run('SELECT k, v FROM demo WHERE k = 42')
+  await expect(page.getByTestId('sql-result')).toContainText('42')
+  await expect(page.getByTestId('console-status')).toContainText('index demo_k [42, 42]')
+
+  const committed = Number(await page.getByTestId('txn-committed').textContent())
+  await run('BEGIN')
+  await expect(page.getByTestId('in-txn')).toBeVisible()
+  await expect(page.getByTestId('txn-active')).toHaveText('1', { timeout: 2_000 })
+  await run('DELETE FROM demo WHERE k <= 10')
+  await run('COMMIT')
+  await expect(page.getByTestId('in-txn')).toHaveCount(0)
+  await expect(page.getByTestId('console-status')).toContainText('committed as CSN')
+  await expect(page.getByTestId('key-count')).toHaveText('90', { timeout: 2_000 })
+  await expect(page.getByTestId('txn-committed')).not.toHaveText(String(committed), { timeout: 2_000 })
+  // MVCC: the deleted rows' versions keep their index entries.
+  await expect(page.getByTestId('index-entries')).toHaveText('100', { timeout: 2_000 })
+  await expect(page.getByTestId('event-log')).toContainText('commit')
+})
+
+test('checkpoint empties the log and the time-travel tab reads the past', async ({ page }) => {
+  await page.request.post('/api/workload', { data: { op: 'insert_range', from: 1, to: 60 } })
+  await expect(page.getByTestId('wal-flushes')).not.toHaveText('0', { timeout: 2_000 })
+  await page.getByTestId('checkpoint').click()
+  await expect(page.getByTestId('wal-checkpoints')).toHaveText('1', { timeout: 2_000 })
+  await expect(page.getByTestId('wal-bytes')).toHaveText('0 B', { timeout: 2_000 })
+
+  await page.getByRole('tab', { name: 'Time travel' }).click()
+  await expect(page.getByTestId('asof-result')).toContainText('60', { timeout: 2_000 })
+  // At commit 1 only the first INSERT chunk (50 rows) existed, not all 60.
+  const slider = page.getByTestId('asof-slider')
+  await slider.focus()
+  await page.keyboard.press('Home')
+  await expect(page.getByTestId('asof-csn')).toContainText('AS OF 1 /')
+  await expect(page.getByTestId('asof-result')).not.toContainText('60', { timeout: 2_000 })
+})

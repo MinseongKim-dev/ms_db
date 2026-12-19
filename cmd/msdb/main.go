@@ -1,5 +1,7 @@
 // Command msdb runs MS_DB tools. With --studio it serves the Glass-Box
-// Studio on a demo index.
+// Studio on a demo index; with --cluster it runs one node of a
+// Raft-replicated SQL cluster; with only --data it serves one crash-safe
+// database over HTTP (and stdin with --repl).
 package main
 
 import (
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"github.com/MinseongKim-dev/ms_db/studio"
@@ -21,20 +24,53 @@ func main() {
 	pool := flag.Int("pool", 16, "buffer pool frames")
 	leaf := flag.Int("leaf", 4, "B+Tree max keys per leaf")
 	internal := flag.Int("internal", 4, "B+Tree max keys per internal node")
+	clusterID := flag.Int("cluster-id", -1, "this node's index in --cluster")
+	clusterPeers := flag.String("cluster", "", "comma-separated Raft addresses of every node")
+	httpAddr := flag.String("http", "127.0.0.1:8001", "SQL HTTP listen address (single-node or cluster mode)")
+	dataDir := flag.String("data", "", "data directory (single-node or cluster mode)")
+	repl := flag.Bool("repl", false, "also read SQL from stdin (single-node mode)")
+	watch := flag.String("watch", "", "Studio: comma-separated HTTP addresses of cluster nodes to show")
 	flag.Parse()
 
+	if *clusterPeers != "" {
+		if *dataDir == "" {
+			log.Fatal("--data is required in cluster mode")
+		}
+		if err := runCluster(*clusterID, *clusterPeers, *httpAddr, *dataDir); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *dataDir != "" && !*studioMode {
+		if err := runSingle(*httpAddr, *dataDir, *repl); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if !*studioMode {
-		fmt.Fprintln(os.Stderr, "usage: msdb --studio [--addr host:port] [--pool N] [--leaf N] [--internal N]")
+		fmt.Fprintln(os.Stderr, "usage: msdb --studio [--addr host:port] [--data DIR] [--watch host:port,...] [--pool N] [--leaf N]")
+		fmt.Fprintln(os.Stderr, "       msdb --data DIR [--http host:port] [--repl]")
+		fmt.Fprintln(os.Stderr, "       msdb --cluster a,b,c --cluster-id N --http host:port --data DIR")
 		os.Exit(2)
 	}
 
-	dir, err := os.MkdirTemp("", "msdb-studio-")
-	if err != nil {
-		log.Fatal(err)
+	// Without --data the Studio works on a scratch database it may wipe
+	// (reset); with --data it opens that database and never wipes it.
+	dir, scratch := *dataDir, *dataDir == ""
+	if scratch {
+		d, err := os.MkdirTemp("", "msdb-studio-")
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer os.RemoveAll(d)
+		dir = d
 	}
-	defer os.RemoveAll(dir)
-
-	eng, err := studio.NewEngine(studio.Config{Dir: dir, PoolSize: *pool, LeafMax: *leaf, InternalMax: *internal})
+	var peers []string
+	if *watch != "" {
+		peers = strings.Split(*watch, ",")
+	}
+	eng, err := studio.NewEngine(studio.Config{Dir: dir, Scratch: scratch, PoolSize: *pool, LeafMax: *leaf,
+		InternalMax: *internal, Watch: peers})
 	if err != nil {
 		log.Fatal(err)
 	}

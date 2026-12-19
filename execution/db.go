@@ -3,9 +3,12 @@ package execution
 import (
 	"errors"
 	"fmt"
-	"time"
+	"os"
+	"path/filepath"
 
 	"github.com/MinseongKim-dev/ms_db/execution/sql"
+	"github.com/MinseongKim-dev/ms_db/storage"
+	"github.com/MinseongKim-dev/ms_db/telemetry"
 	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
@@ -26,9 +29,21 @@ type Options struct {
 	PoolSize  int           // frames per table file (default 64)
 	Join      JoinAlgorithm // default JoinAuto
 	BlockSize int           // left rows per nested-loop block (default 128)
+	// IndexFanout caps keys per index B+Tree node (0: page-sized nodes).
+	// Small values make index trees tall enough to watch in Studio.
+	IndexFanout int
 
-	// DeadlockInterval is how often the deadlock detector runs (default 50ms).
-	DeadlockInterval time.Duration
+	// WAL, if set, receives every heap change; commits flush it before the
+	// commit record is written. The engine package supplies it after
+	// running crash recovery. nil: no write-ahead logging.
+	WAL WAL
+}
+
+// WAL is the write-ahead log as execution needs it.
+type WAL interface {
+	storage.Logger
+	// Flush makes every appended record durable.
+	Flush() error
 }
 
 // Result is the outcome of one statement.
@@ -36,14 +51,19 @@ type Result struct {
 	Columns      []string // SELECT only
 	Rows         []Tuple  // SELECT only
 	RowsAffected int      // INSERT, UPDATE, DELETE
+
+	// CommitCSN is set when the statement committed a transaction (DB.Exec,
+	// or COMMIT in a Session): SELECT ... AS OF CommitCSN sees its effects.
+	CommitCSN transaction.CSN
 }
 
 // DB runs SQL statements against a catalog in a directory. It is safe for
 // concurrent use: each statement runs in a transaction (its own, for Exec)
-// isolated by strict two-phase locking.
+// under MVCC with serializable snapshot isolation.
 type DB struct {
 	cat  *Catalog
 	txm  *transaction.Manager
+	wal  WAL // nil: no write-ahead logging
 	opts Options
 }
 
@@ -51,7 +71,7 @@ type DB struct {
 func Open(dir string, opts *Options) (*DB, error) {
 	o := Options{PoolSize: 64, BlockSize: 128}
 	if opts != nil {
-		o.Join = opts.Join
+		o.Join, o.WAL, o.IndexFanout = opts.Join, opts.WAL, opts.IndexFanout
 		if opts.PoolSize > 0 {
 			o.PoolSize = opts.PoolSize
 		}
@@ -59,24 +79,100 @@ func Open(dir string, opts *Options) (*DB, error) {
 			o.BlockSize = opts.BlockSize
 		}
 	}
-	cat, err := OpenCatalog(dir, o.PoolSize)
+	var logger storage.Logger
+	if o.WAL != nil {
+		logger = o.WAL
+	} else if fi, err := os.Stat(filepath.Join(dir, "WAL")); err == nil && fi.Size() > walHeaderSize {
+		// Opening without the log would write pages the log does not
+		// know about, so a later recovery would replay it over diverged
+		// pages. Only engine.Open (which recovers first) may open this.
+		return nil, fmt.Errorf("execution: %s has a write-ahead log to recover; open it with engine.Open", dir)
+	}
+	cat, err := openCatalog(dir, o.PoolSize, logger, o.IndexFanout)
 	if err != nil {
 		return nil, err
 	}
-	var interval time.Duration
-	if opts != nil {
-		interval = opts.DeadlockInterval
+	txm, err := transaction.Open(filepath.Join(dir, "TXNLOG"))
+	if err != nil {
+		cat.Close()
+		return nil, err
 	}
-	txm := transaction.NewManager(&transaction.Options{DetectInterval: interval})
-	return &DB{cat: cat, txm: txm, opts: o}, nil
+	return &DB{cat: cat, txm: txm, wal: o.WAL, opts: o}, nil
 }
 
-// Close stops the deadlock detector and flushes and closes every table.
-// Every transaction must have finished.
+// Close flushes and closes every table and the transaction status log.
+// Transactions still open are aborted by the next Open.
 func (db *DB) Close() error {
-	db.txm.Close()
-	return db.cat.Close()
+	err := db.cat.Close()
+	if lerr := db.txm.Close(); err == nil {
+		err = lerr
+	}
+	return err
 }
+
+// SetTelemetry attaches an event bus to the transaction manager.
+func (db *DB) SetTelemetry(b *telemetry.Bus) { db.txm.SetTelemetry(b) }
+
+// TxnStats reports the transaction manager's counters.
+func (db *DB) TxnStats() transaction.Stats { return db.txm.Stats() }
+
+// AccessPath reports how a single-table SELECT would read its table:
+// "seq" or "index <name> [lo, hi]"; "" for anything else.
+func (db *DB) AccessPath(query string) (string, error) {
+	st, err := sql.Parse(query)
+	if err != nil {
+		return "", err
+	}
+	s, ok := st.(*sql.Select)
+	if !ok || s.Join != nil {
+		return "", nil
+	}
+	ti, err := db.cat.Table(s.From.Name)
+	if err != nil {
+		return "", err
+	}
+	return newTxnScan(nil, ti, s.From.Alias, s.Where).(*seqScan).AccessPath(), nil
+}
+
+// Checkpoint flushes every table and then calls truncate with all table
+// changes blocked; see Catalog.Checkpoint.
+func (db *DB) Checkpoint(truncate func() error) error { return db.cat.Checkpoint(truncate) }
+
+// Query runs a SELECT on the latest committed snapshot without starting a
+// transaction: it commits nothing and allocates no CSN, so it leaves no
+// trace in the database. (A replica answering local reads with Exec would
+// advance its own CSN counter and drift from the others.)
+func (db *DB) Query(query string) (*Result, error) {
+	st, err := sql.Parse(query)
+	if err != nil {
+		return nil, err
+	}
+	sel, ok := st.(*sql.Select)
+	if !ok {
+		return nil, fmt.Errorf("execution: Query accepts only SELECT")
+	}
+	rc := db.latestRC()
+	if sel.AsOf != nil {
+		snap, err := db.txm.SnapshotAt(transaction.CSN(*sel.AsOf))
+		if err != nil {
+			return nil, err
+		}
+		rc.snap = snap
+	}
+	return db.runSelect(rc, sel)
+}
+
+// walHeaderSize is the size of an empty write-ahead log (recovery's header).
+const walHeaderSize = 16
+
+// AppliedIndex is the highest replicated-log index recorded by a commit.
+func (db *DB) AppliedIndex() uint64 { return db.txm.AppliedIndex() }
+
+// ActiveTxns counts transactions that have neither committed nor aborted.
+func (db *DB) ActiveTxns() int { return db.txm.NumActive() }
+
+// LastCSN is the commit sequence number of the latest commit.
+func (db *DB) LastCSN() transaction.CSN { return db.txm.LastCSN() }
 
 // PinnedPages reports pinned pages across all tables; zero between queries.
 func (db *DB) PinnedPages() int { return db.cat.PinnedPages() }
@@ -85,11 +181,33 @@ func (db *DB) PinnedPages() int { return db.cat.PinnedPages() }
 func (db *DB) Catalog() *Catalog { return db.cat }
 
 // Exec runs one statement in its own transaction, committing on success and
-// rolling back on any error. Transaction control statements need a Session.
-//
-// An error wrapping transaction.ErrPostCommit comes with a non-nil Result:
-// the statement committed and must not be retried.
+// rolling back on any error. A SELECT ... AS OF runs on that past snapshot
+// without a transaction. Transaction control statements need a Session.
 func (db *DB) Exec(query string) (*Result, error) {
+	// An autocommit statement that fails on a serialization conflict was
+	// rolled back entirely, so running it again is safe: retry a few times
+	// before reporting the conflict.
+	var res *Result
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		res, err = db.execOnce(query)
+		if !errors.Is(err, transaction.ErrSerialization) {
+			return res, err
+		}
+	}
+	return res, err
+}
+
+func (db *DB) execOnce(query string) (*Result, error) {
+	if st, err := sql.Parse(query); err == nil {
+		if sel, ok := st.(*sql.Select); ok && sel.AsOf != nil {
+			snap, err := db.txm.SnapshotAt(transaction.CSN(*sel.AsOf))
+			if err != nil {
+				return nil, err
+			}
+			return db.runSelect(&readCtx{m: db.txm, snap: snap}, sel)
+		}
+	}
 	tx := db.Begin()
 	res, err := tx.Exec(query)
 	if err != nil {
@@ -97,11 +215,9 @@ func (db *DB) Exec(query string) (*Result, error) {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		if errors.Is(err, transaction.ErrPostCommit) {
-			return res, err
-		}
 		return nil, err
 	}
+	res.CommitCSN = tx.CSN()
 	return res, nil
 }
 
@@ -116,13 +232,54 @@ func (db *DB) createTable(s *sql.CreateTable) (*Result, error) {
 	if _, err := db.cat.CreateTable(s.Name, cols); err != nil {
 		return nil, err
 	}
+	// DDL is not transactional: make the catalog entry durable at once, or
+	// a crash could forget a table whose file and rows survive.
+	if db.wal != nil {
+		if err := db.wal.Flush(); err != nil {
+			return nil, err
+		}
+	}
+	return &Result{}, nil
+}
+
+// EnsureTable runs a CREATE TABLE statement unless that table exists. It
+// runs outside any transaction and allocates no CSN, so replicas that each
+// run it once at startup stay aligned.
+func (db *DB) EnsureTable(createStmt string) error {
+	st, err := sql.Parse(createStmt)
+	if err != nil {
+		return err
+	}
+	ct, ok := st.(*sql.CreateTable)
+	if !ok {
+		return fmt.Errorf("execution: EnsureTable needs CREATE TABLE, got %T", st)
+	}
+	if _, err := db.cat.Table(ct.Name); err == nil {
+		return nil
+	}
+	_, err = db.createTable(ct)
+	return err
+}
+
+func (db *DB) createIndex(s *sql.CreateIndex) (*Result, error) {
+	if _, err := db.cat.CreateIndex(s.Name, s.Table, s.Column); err != nil {
+		return nil, err
+	}
+	// The definition row must be durable like CREATE TABLE's; the index
+	// contents are rebuilt from the heap at every open.
+	if db.wal != nil {
+		if err := db.wal.Flush(); err != nil {
+			return nil, err
+		}
+	}
 	return &Result{}, nil
 }
 
 // insert validates and encodes every row before writing any, so a bad row
-// writes nothing. It takes IX on the table (concurrent inserts proceed, any
-// scan's S lock waits) and X on each new row, and registers an undo that
-// removes the row physically.
+// writes nothing, then appends one version per row created by tx. The table
+// write is recorded for SSI, so a concurrent reader of the table (which
+// cannot see these rows) gets a rw-dependency on tx: this is how phantoms
+// are caught.
 func (db *DB) insert(tx *Tx, s *sql.Insert) (*Result, error) {
 	ti, err := db.cat.Table(s.Table)
 	if err != nil {
@@ -172,7 +329,7 @@ func (db *DB) insert(tx *Tx, s *sql.Insert) (*Result, error) {
 		encoded = append(encoded, b)
 	}
 
-	if err := tx.lock(transaction.TableResource(ti.Name), transaction.IX); err != nil {
+	if err := db.txm.RecordWrite(tx.t, ti.Name); err != nil {
 		return nil, err
 	}
 	for _, b := range encoded {

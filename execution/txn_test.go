@@ -14,7 +14,7 @@ import (
 )
 
 // retry runs fn in a fresh transaction until it commits, retrying only on
-// deadlock aborts (the documented way to handle ErrDeadlock).
+// serialization failures (the documented way to handle ErrSerialization).
 func retry(t *testing.T, db *DB, fn func(tx *Tx) error) (aborts int) {
 	t.Helper()
 	for {
@@ -27,7 +27,7 @@ func retry(t *testing.T, db *DB, fn func(tx *Tx) error) (aborts int) {
 			return aborts
 		}
 		tx.Rollback() // no-op if already aborted
-		if !errors.Is(err, transaction.ErrDeadlock) {
+		if !errors.Is(err, transaction.ErrSerialization) {
 			t.Errorf("txn failed: %v", err)
 			return aborts
 		}
@@ -172,9 +172,9 @@ func TestNoLostUpdates(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < per; i++ {
 				n := retry(t, db, func(tx *Tx) error {
-					// Read, then write: under 2PL the S→SIX upgrade of two
-					// readers deadlocks, which is exactly what the detector
-					// must break.
+					// Read, then write: two concurrent increments read the
+					// same snapshot, so one must fail (write-write conflict
+					// or SSI) and retry, or an increment would be lost.
 					if _, err := tx.Exec("SELECT v FROM c WHERE id = 1"); err != nil {
 						return err
 					}
@@ -189,7 +189,7 @@ func TestNoLostUpdates(t *testing.T) {
 	if got := scalar(t, db, "SELECT v FROM c"); got != fmt.Sprint(workers*per) {
 		t.Fatalf("counter = %s, want %d (lost updates)", got, workers*per)
 	}
-	t.Logf("%d deadlock aborts retried", aborts.Load())
+	t.Logf("%d serialization failures retried", aborts.Load())
 	if n := db.PinnedPages(); n != 0 {
 		t.Fatalf("%d pages pinned", n)
 	}
@@ -260,9 +260,8 @@ func TestBankTransfersSerializable(t *testing.T) {
 	}
 }
 
-// A reader must not see an uncommitted write: it waits, and after the
-// writer rolls back it sees the original value.
-func TestNoDirtyRead(t *testing.T) {
+// Readers neither wait for writers nor see their uncommitted versions.
+func TestReadersDontBlockOrSeeUncommitted(t *testing.T) {
 	db := openDB(t, t.TempDir(), JoinAuto)
 	defer db.Close()
 	exec(t, db, "CREATE TABLE t (k INT, v INT)")
@@ -272,29 +271,194 @@ func TestNoDirtyRead(t *testing.T) {
 	if _, err := w.Exec("UPDATE t SET v = 99 WHERE k = 1"); err != nil {
 		t.Fatal(err)
 	}
-	got := make(chan string, 1)
+	done := make(chan string, 1)
 	go func() {
 		res, err := db.Exec("SELECT v FROM t")
 		if err != nil {
-			got <- err.Error()
+			done <- err.Error()
 			return
 		}
-		got <- rowsString(res)
+		done <- rowsString(res)
 	}()
 	select {
-	case v := <-got:
-		t.Fatalf("reader did not wait for the writer; saw %q", v)
-	case <-time.After(150 * time.Millisecond):
+	case v := <-done:
+		if v != "10\n" {
+			t.Fatalf("reader saw %q while the writer was open, want 10", v)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("reader blocked on an uncommitted writer")
 	}
 	if err := w.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case v := <-got:
-		if v != "10\n" {
-			t.Fatalf("reader saw %q after rollback, want 10", v)
+	if got := scalar(t, db, "SELECT v FROM t"); got != "10" {
+		t.Fatalf("after rollback v = %s", got)
+	}
+}
+
+// A transaction keeps reading the snapshot it started with, even after
+// another transaction commits a change (repeatable reads, no phantoms).
+func TestSnapshotIsStable(t *testing.T) {
+	db := openDB(t, t.TempDir(), JoinAuto)
+	defer db.Close()
+	exec(t, db, "CREATE TABLE t (k INT, v INT)")
+	exec(t, db, "INSERT INTO t VALUES (1, 10)")
+
+	r := db.Begin()
+	first, err := r.Exec("SELECT k, v FROM t ORDER BY k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(t, db, "UPDATE t SET v = 20 WHERE k = 1")
+	exec(t, db, "INSERT INTO t VALUES (2, 30)")
+	again, err := r.Exec("SELECT k, v FROM t ORDER BY k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rowsString(first) != rowsString(again) || rowsString(again) != "1|10\n" {
+		t.Fatalf("snapshot moved: first %q, again %q", rowsString(first), rowsString(again))
+	}
+	if err := r.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := rowsString(exec(t, db, "SELECT k, v FROM t ORDER BY k")); got != "1|20\n2|30\n" {
+		t.Fatalf("latest state %q", got)
+	}
+}
+
+// Write skew: two doctors are on call; each transaction checks that at
+// least two are on call, then takes a different doctor off. Snapshot
+// isolation would commit both and leave nobody on call; SSI must abort one.
+func TestWriteSkewPrevented(t *testing.T) {
+	db := openDB(t, t.TempDir(), JoinAuto)
+	defer db.Close()
+	exec(t, db, "CREATE TABLE oncall (doctor INT, on_call INT)")
+	exec(t, db, "INSERT INTO oncall VALUES (1, 1), (2, 1)")
+
+	t1, t2 := db.Begin(), db.Begin()
+	for _, step := range []struct {
+		tx *Tx
+		q  string
+	}{
+		{t1, "SELECT COUNT(*) FROM oncall WHERE on_call = 1"},
+		{t2, "SELECT COUNT(*) FROM oncall WHERE on_call = 1"},
+		{t1, "UPDATE oncall SET on_call = 0 WHERE doctor = 1"},
+		{t2, "UPDATE oncall SET on_call = 0 WHERE doctor = 2"},
+	} {
+		step.tx.Exec(step.q) // an error aborts that transaction; checked below
+	}
+	committed := 0
+	for _, tx := range []*Tx{t1, t2} {
+		if err := tx.Commit(); err == nil {
+			committed++
+		} else if !errors.Is(err, transaction.ErrSerialization) && !errors.Is(err, ErrTxnAborted) {
+			t.Fatalf("unexpected commit error: %v", err)
 		}
-	case <-time.After(time.Second):
-		t.Fatal("reader still blocked after the writer rolled back")
+	}
+	if committed != 1 {
+		t.Fatalf("%d of 2 transactions committed, want exactly 1", committed)
+	}
+	if got := scalar(t, db, "SELECT COUNT(*) FROM oncall WHERE on_call = 1"); got != "1" {
+		t.Fatalf("%s doctors on call, want 1", got)
+	}
+}
+
+// AS OF reads the database as it was at an earlier commit.
+func TestAsOf(t *testing.T) {
+	db := openDB(t, t.TempDir(), JoinAuto)
+	defer db.Close()
+	exec(t, db, "CREATE TABLE t (k INT, v INT)")
+	before := exec(t, db, "INSERT INTO t VALUES (1, 10), (2, 20)").CommitCSN
+	if before == 0 {
+		t.Fatal("autocommit result has no CommitCSN")
+	}
+	exec(t, db, "UPDATE t SET v = v + 100")
+	exec(t, db, "DELETE FROM t WHERE k = 2")
+
+	q := fmt.Sprintf("SELECT k, v FROM t ORDER BY k AS OF %d", before)
+	if got := rowsString(exec(t, db, q)); got != "1|10\n2|20\n" {
+		t.Fatalf("AS OF %d:\n%s", before, got)
+	}
+	if got := rowsString(exec(t, db, "SELECT k, v FROM t ORDER BY k")); got != "1|110\n" {
+		t.Fatalf("latest:\n%s", got)
+	}
+	if _, err := db.Exec(fmt.Sprintf("SELECT k FROM t AS OF %d", db.LastCSN()+1)); err == nil {
+		t.Fatal("AS OF the future succeeded")
+	}
+	tx := db.Begin()
+	defer tx.Rollback()
+	if _, err := tx.Exec(q); err == nil {
+		t.Fatal("AS OF inside a transaction succeeded")
+	}
+}
+
+// Versions written by a rolled-back (or never finished) transaction stay
+// invisible after the database is reopened.
+func TestAbortedVersionsInvisibleAfterReopen(t *testing.T) {
+	dir := t.TempDir()
+	db := openDB(t, dir, JoinAuto)
+	exec(t, db, "CREATE TABLE t (k INT)")
+	exec(t, db, "INSERT INTO t VALUES (1)")
+	rb := db.Begin()
+	rb.Exec("INSERT INTO t VALUES (2)")
+	rb.Exec("DELETE FROM t WHERE k = 1")
+	rb.Rollback()
+	open := db.Begin()
+	open.Exec("INSERT INTO t VALUES (3)") // never finished
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db = openDB(t, dir, JoinAuto)
+	defer db.Close()
+	if got := rowsString(exec(t, db, "SELECT k FROM t ORDER BY k")); got != "1\n" {
+		t.Fatalf("after reopen:\n%s", got)
+	}
+	exec(t, db, "INSERT INTO t VALUES (4)")
+	if got := rowsString(exec(t, db, "SELECT k FROM t ORDER BY k")); got != "1\n4\n" {
+		t.Fatalf("new txn after reopen:\n%s", got)
+	}
+}
+
+// The retry signal survives the error chain: committing a transaction that
+// a serialization failure already aborted still reports ErrSerialization,
+// so a client knows the work can be retried.
+func TestAbortedCommitKeepsRetrySignal(t *testing.T) {
+	db := openDB(t, t.TempDir(), JoinAuto)
+	defer db.Close()
+	exec(t, db, "CREATE TABLE t (k INT, v INT)")
+	exec(t, db, "INSERT INTO t VALUES (1, 0)")
+	t1, t2 := db.Begin(), db.Begin()
+	if _, err := t1.Exec("UPDATE t SET v = 1 WHERE k = 1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := t2.Exec("UPDATE t SET v = 2 WHERE k = 1"); !errors.Is(err, transaction.ErrSerialization) {
+		t.Fatalf("second updater: %v, want ErrSerialization", err)
+	}
+	if err := t2.Commit(); !errors.Is(err, transaction.ErrSerialization) || !errors.Is(err, ErrTxnAborted) {
+		t.Fatalf("commit after failure: %v, want both ErrTxnAborted and ErrSerialization", err)
+	}
+	t1.Commit()
+}
+
+// An UPDATE that matches no row writes nothing, so it must not conflict
+// with a concurrent writer of the same table.
+func TestNoMatchUpdateDoesNotConflict(t *testing.T) {
+	db := openDB(t, t.TempDir(), JoinAuto)
+	defer db.Close()
+	exec(t, db, "CREATE TABLE t (k INT, v INT)")
+	exec(t, db, "INSERT INTO t VALUES (1, 0)")
+	t1, t2 := db.Begin(), db.Begin()
+	if _, err := t1.Exec("UPDATE t SET v = 1 WHERE k = 1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := t2.Exec("UPDATE t SET v = 2 WHERE k = 999"); err != nil {
+		t.Fatalf("zero-row update conflicted: %v", err)
+	}
+	if err := t1.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := t2.Commit(); err != nil {
+		t.Fatalf("zero-row update failed to commit: %v", err)
 	}
 }

@@ -1,13 +1,19 @@
 # transaction
 
-**Phase 3a: strict two-phase locking.** This package is fully replaced by MVCC/SSI in Phase 3b, and the two are never kept side by side.
+**Phase 3b: MVCC with serializable snapshot isolation (SSI).** It fully replaced the Phase 3a strict-2PL lock manager, which can still be found in git history (PR #9).
 
-- **Locks:** multi-granularity locks (IS, IX, S, SIX, X) on tables and rows, held until commit or abort.
-- **Grant rule:** a request is granted when it is compatible with every holder and every pending upgrade. Pending upgrades take priority, so a stream of new readers cannot starve an S→SIX upgrade. There is no FIFO queue.
-- **Deadlocks:** a detector rebuilds the wait-for graph every 50ms from the same `blockers()` function the grant decision uses. It aborts the largest txn_id on each cycle and never a transaction that only waits into a cycle.
-- **Commit and abort hooks:** undo actions run newest first on abort. Commit actions are post-commit cleanup; if one fails, the error wraps `ErrPostCommit`.
+- **Versions:** every row version has `xmin` (the transaction that created it) and `xmax` (the one that deleted or superseded it). An UPDATE stamps `xmax` on the old version and appends a new one.
+- **Snapshots:** a transaction sees everything committed at or before its start CSN, plus its own writes. Readers never block and are never blocked.
+- **Abort:** nothing has to be undone. Versions written by an aborted transaction are invisible, and its `xmax` stamps are ignored, because visibility is decided from the status table.
+- **Write-write conflicts:** first-updater-wins. Stamping a version that a concurrent, non-aborted transaction already stamped fails at once with `ErrSerialization`.
+- **SSI:**
+  - Tracks rw-antidependencies at table granularity, which also catches phantoms.
+  - Aborts the transaction that would complete a dangerous structure T0 →rw T1 →rw T2 (Cahill et al., 2008). A transaction that has both a live incoming and a live outgoing edge is also refused at commit.
+- **AS OF:** `SnapshotAt(csn)` reads a past commit. No versions are ever garbage-collected yet.
+- **Status log:** `TXNLOG` stores commit records and reserved transaction IDs. Anything not logged as committed counts as aborted after a restart, and IDs are never reused.
 
 Known limits:
-- A plain (non-upgrade) X request can starve.
-- A retried transaction gets a new, larger ID, so under heavy contention it can be chosen as the victim again and again.
-- There is no WAL (Phase 4).
+- Table-level read tracking causes false-positive aborts between transactions that touch different rows of the same table.
+- There is no vacuum, so old and aborted versions pile up.
+- The log is not fsynced; durability comes with the Phase 4 WAL.
+- A retried transaction may hit the same conflict again; callers retry on `ErrSerialization`.

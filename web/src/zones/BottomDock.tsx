@@ -1,9 +1,10 @@
 import * as Tabs from '@radix-ui/react-tabs'
 import { History, ListTree, TriangleAlert } from 'lucide-react'
 import clsx from 'clsx'
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { runSQL } from '../lib/api'
 import type { LogEntry } from '../lib/stream'
-import type { EventKind } from '../lib/types'
+import type { EventKind, SQLResult } from '../lib/types'
 
 const KIND: Record<EventKind, { label: string; cls: string; detail: (page: number, arg: number) => string }> = {
   BufferHit: { label: 'hit', cls: 'text-flow', detail: (p) => `page ${p} already in pool` },
@@ -14,11 +15,15 @@ const KIND: Record<EventKind, { label: string; cls: string; detail: (page: numbe
   BTreeMerge: { label: 'merge', cls: 'text-intel', detail: (p, a) => `p${p} absorbed p${a}` },
   BTreeBorrow: { label: 'borrow', cls: 'text-intel', detail: (p, a) => `p${p} borrowed from p${a}` },
   BTreeRootChange: { label: 'root', cls: 'text-intel', detail: (p, a) => `root p${a} → p${p}` },
+  TxnBegin: { label: 'begin', cls: 'text-ink-muted', detail: (_, a) => `transaction ${a} began` },
+  TxnCommit: { label: 'commit', cls: 'text-flow', detail: (_, a) => `committed as CSN ${a} (visible once durable)` },
+  TxnAbort: { label: 'abort', cls: 'text-alert', detail: (_, a) => `transaction ${a} aborted — its versions stay, invisible` },
+  WALFlush: { label: 'wal fsync', cls: 'text-dirty', detail: (_, a) => `group flush made ${a} bytes durable` },
+  Checkpoint: { label: 'checkpoint', cls: 'text-intel', detail: (_, a) => `checkpoint #${a}: pages flushed, log emptied` },
 }
 
-/** Bottom dock: the raw telemetry stream, and the slot where MVCC
- *  time-travel will live. */
-export function BottomDock({ log }: { log: LogEntry[] }) {
+/** Bottom dock: the raw telemetry stream, and MVCC time travel. */
+export function BottomDock({ log, lastCSN }: { log: LogEntry[]; lastCSN: number }) {
   const end = useRef<HTMLDivElement>(null)
   // Braces matter: in current Chromium scrollIntoView() returns a Promise,
   // and an effect must return nothing or a cleanup function.
@@ -67,17 +72,82 @@ export function BottomDock({ log }: { log: LogEntry[] }) {
         <div ref={end} />
       </Tabs.Content>
 
-      <Tabs.Content value="time" className="flex flex-1 flex-col justify-center gap-3 px-6">
-        <div className="relative h-1.5 rounded-full bg-raised">
-          {[8, 21, 37, 52, 66, 81].map((x) => (
-            <span key={x} className="absolute top-1/2 h-2 w-2 -translate-y-1/2 rounded-full border border-hairline-strong bg-panel" style={{ left: `${x}%` }} />
-          ))}
-          <span className="absolute right-0 top-1/2 h-3.5 w-3.5 -translate-y-1/2 rounded-full border-2 border-flow bg-canvas" />
-        </div>
-        <p className="text-[12px] text-ink-faint">
-          MVCC <span className="num text-ink-muted">AS OF</span> 스냅샷 타임머신은 Phase 3에서 활성화됩니다. 슬라이더를 과거 트랜잭션으로 끌면 이 화면 전체가 그 시점으로 되감깁니다.
-        </p>
+      <Tabs.Content value="time" className="min-h-0 flex-1">
+        <TimeTravel lastCSN={lastCSN} />
       </Tabs.Content>
     </Tabs.Root>
+  )
+}
+
+/** Runs a query AS OF any past commit: MVCC keeps every version, so the
+ *  database can be read as it was after commit N. */
+function TimeTravel({ lastCSN }: { lastCSN: number }) {
+  const [query, setQuery] = useState('SELECT COUNT(*), SUM(v), MIN(k), MAX(k) FROM demo')
+  const [csn, setCsn] = useState(0)
+  const [follow, setFollow] = useState(true)
+  const [res, setRes] = useState<SQLResult | null>(null)
+  const at = follow ? lastCSN : Math.min(csn, lastCSN)
+
+  useEffect(() => {
+    if (at < 1) return
+    let cancelled = false
+    const t = window.setTimeout(() => {
+      runSQL(`${query} AS OF ${at}`)
+        .then((r) => !cancelled && setRes(r))
+        .catch((e) => !cancelled && setRes({ error: (e as Error).message, rowsAffected: 0, inTxn: false }))
+    }, 120)
+    return () => {
+      cancelled = true
+      window.clearTimeout(t)
+    }
+  }, [query, at])
+
+  return (
+    <div className="flex h-full flex-col gap-2 px-4 py-2">
+      <div className="flex items-center gap-3">
+        <input
+          type="range"
+          min={1}
+          max={Math.max(1, lastCSN)}
+          value={Math.max(1, at)}
+          onChange={(e) => {
+            setFollow(false)
+            setCsn(+e.target.value)
+          }}
+          aria-label="AS OF commit"
+          data-testid="asof-slider"
+          className="flex-1 accent-[var(--color-flow)]"
+        />
+        <span className="num w-36 text-right text-[12px] text-ink-muted" data-testid="asof-csn">AS OF {at} / {lastCSN}</span>
+        <label className="flex items-center gap-1 text-[11px] text-ink-faint">
+          <input type="checkbox" checked={follow} onChange={(e) => setFollow(e.target.checked)} className="accent-[var(--color-flow)]" /> latest
+        </label>
+      </div>
+      <input
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        spellCheck={false}
+        aria-label="Time travel query"
+        className="num rounded-md border border-hairline bg-canvas px-2 py-1 text-[12px] text-ink outline-none"
+      />
+      <div className="min-h-0 flex-1 overflow-auto text-[12px]" data-testid="asof-result">
+        {res?.error ? (
+          <p className="text-alert">{res.error}</p>
+        ) : res?.columns ? (
+          <table className="num w-full">
+            <thead className="text-ink-faint">
+              <tr>{res.columns.map((c, i) => <th key={i} className="px-2 text-left font-normal">{c}</th>)}</tr>
+            </thead>
+            <tbody>
+              {(res.rows ?? []).map((r, i) => (
+                <tr key={i} className="text-ink-muted">{r.map((v, j) => <td key={j} className="px-2">{v}</td>)}</tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
+          <p className="text-ink-faint">커밋이 생기면 슬라이더로 어느 시점의 데이터베이스든 다시 읽을 수 있습니다 (SELECT … AS OF csn).</p>
+        )}
+      </div>
+    </div>
   )
 }

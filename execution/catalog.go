@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -13,100 +14,129 @@ import (
 
 	"github.com/MinseongKim-dev/ms_db/execution/sql"
 	"github.com/MinseongKim-dev/ms_db/storage"
+	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
 // TableInfo is one table: its schema and the heap holding its rows.
 //
-// Each stored row is one flag byte followed by the encoded tuple. The flag
-// marks a row deleted by a transaction that has not finished yet: the row
-// stays in place (same RID, same length) so an abort can clear the flag
-// again, and commit removes it physically. Scans skip flagged rows; under
-// 2PL only the deleting transaction itself can reach them.
+// The heap holds row versions (MVCC). Each version is a header with xmin
+// (creating transaction) and xmax (deleting/superseding transaction, 0 if
+// none) followed by the encoded tuple. Versions are only ever appended or
+// have their xmax stamped in place; which ones a reader sees is decided by
+// its snapshot (transaction.Manager.Visible).
 //
-// latch protects the heap's pages and its first/last pointers for the length
-// of one heap call. It is a short-term physical latch, not a transaction
-// lock: transaction isolation comes from the lock manager.
+// latch protects the heap's pages and first/last pointers for the length of
+// one heap call, and makes "check xmax, then stamp it" atomic. It is a
+// short-term physical latch; isolation comes from MVCC/SSI.
 type TableInfo struct {
 	Name   string
 	Schema *Schema
 	Heap   *storage.TableHeap
 
-	latch sync.Mutex
-	dm    *storage.DiskManager
-	bp    *storage.BufferPool
+	latch   sync.Mutex
+	dm      *storage.DiskManager
+	bp      *storage.BufferPool
+	indexes []*Index // guarded by latch
 }
 
-// Row layout. Every stored row is a header followed by the encoded tuple;
-// these helpers are the only code that knows the header's shape, so a
-// format change (MVCC version stamps in Phase 3b) is confined to them and
-// to formatVersion.
-const (
-	rowHeaderSize      = 1
-	rowLive       byte = 0
-	rowDeleted    byte = 1
-)
+// Pool exposes the table's buffer pool for read-only observers (Studio).
+func (ti *TableInfo) Pool() *storage.BufferPool { return ti.bp }
 
-func makeRow(tuple []byte) []byte  { return append([]byte{rowLive}, tuple...) }
-func rowIsDeleted(row []byte) bool { return row[0] == rowDeleted }
-func rowTuple(row []byte) []byte   { return row[rowHeaderSize:] }
-func setRowDeleted(row []byte, deleted bool) {
-	row[0] = rowLive
-	if deleted {
-		row[0] = rowDeleted
-	}
+// Row layout: xmin uint64 | xmax uint64 | encoded tuple (little-endian).
+// These helpers are the only code that knows the header's shape; a layout
+// change must also bump formatVersion.
+const rowHeaderSize = 16
+
+func makeRow(xmin transaction.TxnID, tuple []byte) []byte {
+	row := make([]byte, rowHeaderSize, rowHeaderSize+len(tuple))
+	binary.LittleEndian.PutUint64(row[0:8], uint64(xmin))
+	return append(row, tuple...)
+}
+func rowXmin(row []byte) transaction.TxnID {
+	return transaction.TxnID(binary.LittleEndian.Uint64(row[0:8]))
+}
+func rowXmax(row []byte) transaction.TxnID {
+	return transaction.TxnID(binary.LittleEndian.Uint64(row[8:16]))
+}
+func setRowXmax(row []byte, x transaction.TxnID) {
+	binary.LittleEndian.PutUint64(row[8:16], uint64(x))
+}
+func rowTuple(row []byte) []byte { return row[rowHeaderSize:] }
+
+// visibility decides which versions a scan returns. nil means the frozen
+// world: only versions created outside any transaction and never deleted
+// (catalog rows, executor tests).
+type visibility func(xmin, xmax transaction.TxnID) bool
+
+func frozenOnly(xmin, xmax transaction.TxnID) bool {
+	return xmin == transaction.Frozen && xmax == 0
 }
 
-// Insert encodes t against the table schema and appends it as a live row.
-// It takes no transaction lock and registers no undo: it is for loading the
-// catalog and for executor tests. SQL INSERT goes through Tx.insertRow.
+// Insert encodes t and appends it as a frozen version, visible to everyone
+// at once. It bypasses transactions: it is for the catalog and for
+// executor tests. SQL INSERT goes through Tx.
 func (ti *TableInfo) Insert(t Tuple) (storage.RID, error) {
 	b, err := EncodeTuple(ti.Schema, t)
 	if err != nil {
 		return storage.RID{}, err
 	}
-	return ti.insertEncoded(b)
+	return ti.insertVersion(transaction.Frozen, b)
 }
 
-func (ti *TableInfo) insertEncoded(b []byte) (storage.RID, error) {
-	row := makeRow(b)
+func (ti *TableInfo) insertVersion(xmin transaction.TxnID, b []byte) (storage.RID, error) {
+	row := makeRow(xmin, b)
 	if len(row) > storage.MaxHeapTupleSize {
 		return storage.RID{}, fmt.Errorf("%w: row is %d bytes", storage.ErrTupleTooLarge, len(row))
 	}
 	ti.latch.Lock()
 	defer ti.latch.Unlock()
-	return ti.Heap.Insert(row)
+	rid, err := ti.Heap.InsertTxn(uint64(xmin), row)
+	if err != nil {
+		return rid, err
+	}
+	// Index the new version in the same critical section, so an index
+	// scan never sees the version without its entry. A failure here fails
+	// the statement (and so its transaction); the version stays invisible.
+	for _, ix := range ti.indexes {
+		if err := ix.add(ti.Schema, rid, row); err != nil {
+			return rid, fmt.Errorf("index %s: %w", ix.Name, err)
+		}
+	}
+	return rid, nil
 }
 
-// setDeleted flips the delete flag of the row at rid in place.
-func (ti *TableInfo) setDeleted(rid storage.RID, deleted bool) error {
+// stampXmax marks the version at rid deleted by t. Reading the current xmax,
+// checking it with Claim and writing the new one happen under the latch, so
+// two transactions can never both stamp the same version.
+func (ti *TableInfo) stampXmax(m *transaction.Manager, t *transaction.Txn, rid storage.RID) error {
 	ti.latch.Lock()
 	defer ti.latch.Unlock()
 	row, err := ti.Heap.Get(rid)
 	if err != nil {
 		return err
 	}
-	setRowDeleted(row, deleted)
-	return ti.Heap.Overwrite(rid, row)
+	if err := m.Claim(t, rowXmax(row)); err != nil {
+		return err
+	}
+	setRowXmax(row, t.ID())
+	return ti.Heap.OverwriteTxn(uint64(t.ID()), rid, row)
 }
 
-// remove deletes the row at rid physically.
-func (ti *TableInfo) remove(rid storage.RID) error {
-	ti.latch.Lock()
-	defer ti.latch.Unlock()
-	return ti.Heap.Delete(rid)
-}
-
-// rowIter returns live rows in RID order, taking the latch per row so other
-// transactions' heap calls interleave between rows.
+// rowIter returns the versions vis accepts, in RID order, taking the latch
+// per row so other transactions' heap calls interleave between rows.
 type rowIter struct {
-	ti *TableInfo
-	it *storage.TableIterator
+	ti  *TableInfo
+	it  *storage.TableIterator
+	vis visibility
 }
 
-func (ti *TableInfo) rows() *rowIter {
+func (ti *TableInfo) rows(vis visibility) *rowIter {
+	if vis == nil {
+		vis = frozenOnly
+	}
 	ti.latch.Lock()
 	defer ti.latch.Unlock()
-	return &rowIter{ti: ti, it: ti.Heap.Iterator()}
+	return &rowIter{ti: ti, it: ti.Heap.Iterator(), vis: vis}
 }
 
 func (r *rowIter) Next() (storage.RID, Tuple, bool, error) {
@@ -120,7 +150,7 @@ func (r *rowIter) Next() (storage.RID, Tuple, bool, error) {
 		if len(b) < rowHeaderSize {
 			return storage.RID{}, nil, false, fmt.Errorf("%w: short row at %v", errCorruptTuple, rid)
 		}
-		if rowIsDeleted(b) {
+		if !r.vis(rowXmin(b), rowXmax(b)) {
 			continue
 		}
 		t, err := DecodeTuple(r.ti.Schema, rowTuple(b))
@@ -128,12 +158,11 @@ func (r *rowIter) Next() (storage.RID, Tuple, bool, error) {
 	}
 }
 
-// count returns the number of live rows; the planner uses it to pick the
-// hash-join build side. It takes no transaction lock, so it may count rows
-// of uncommitted transactions; that only affects a heuristic.
-func (ti *TableInfo) count() (int, error) {
+// count returns the number of rows vis accepts; the planner uses it to pick
+// the hash-join build side.
+func (ti *TableInfo) count(vis visibility) (int, error) {
 	n := 0
-	it := ti.rows()
+	it := ti.rows(vis)
 	for {
 		_, _, ok, err := it.Next()
 		if err != nil || !ok {
@@ -148,16 +177,21 @@ func (ti *TableInfo) count() (int, error) {
 //	catalog.db    a TableHeap of (name VARCHAR, columns VARCHAR) rows, where
 //	              columns is "col:TYPE,col:TYPE"
 //	<name>.tbl    one TableHeap file per table
+//	<name>.idx    one B+Tree file per index, rebuilt at every open; the
+//	              index's catalog row is (name, "INDEX table(column)")
 //	FORMAT        the on-disk format version (formatVersion)
 //
 // Each file gets its own BufferPool of poolSize frames, because a
 // BufferPool serves exactly one DiskManager.
 type Catalog struct {
-	mu       sync.RWMutex // guards tables
-	dir      string
-	poolSize int
-	meta     *TableInfo
-	tables   map[string]*TableInfo
+	mu          sync.RWMutex   // guards tables and indexes
+	log         storage.Logger // nil: no write-ahead logging
+	dir         string
+	poolSize    int
+	indexFanout int // B+Tree keys per node for indexes; 0: page-sized
+	meta        *TableInfo
+	tables      map[string]*TableInfo
+	indexes     map[string]*Index
 }
 
 var (
@@ -170,7 +204,9 @@ var (
 //
 //	1  Phase 2: rows are bare encoded tuples (no FORMAT file)
 //	2  Phase 3a: one header byte (delete flag) before each tuple
-const formatVersion = 2
+//	3  Phase 3b: xmin/xmax version header (16 bytes); TXNLOG status log
+//	4  Phase 4: pageLSN in every heap page header; WAL file
+const formatVersion = 4
 
 const formatFile = "FORMAT"
 
@@ -178,8 +214,9 @@ const formatFile = "FORMAT"
 // There is no migration: the files would otherwise be misread silently.
 var ErrIncompatibleFormat = errors.New("execution: database directory uses an incompatible on-disk format")
 
-// checkFormat verifies dir's format version, stamping a new directory.
-func checkFormat(dir string) error {
+// CheckFormat verifies dir's on-disk format version, stamping a new
+// directory. Run it before anything else touches the files (recovery).
+func CheckFormat(dir string) error {
 	path := filepath.Join(dir, formatFile)
 	b, err := os.ReadFile(path)
 	switch {
@@ -195,22 +232,54 @@ func checkFormat(dir string) error {
 	if fi, err := os.Stat(filepath.Join(dir, "catalog.db")); err == nil && fi.Size() > 0 {
 		return fmt.Errorf("%w: catalog has no %s file, so it predates format %d", ErrIncompatibleFormat, formatFile, formatVersion)
 	}
-	return os.WriteFile(path, []byte(strconv.Itoa(formatVersion)+"\n"), 0o644)
+	if err := os.WriteFile(path, []byte(strconv.Itoa(formatVersion)+"\n"), 0o644); err != nil {
+		return err
+	}
+	return syncPathAndDir(path)
 }
 
-// OpenCatalog opens (or creates) the catalog in dir and every table in it.
+// syncPathAndDir fsyncs a file and its directory entry.
+func syncPathAndDir(path string) error {
+	for _, p := range []string{path, filepath.Dir(path)} {
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		err = f.Sync()
+		f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// OpenCatalog opens (or creates) the catalog in dir and every table in it,
+// without write-ahead logging.
 func OpenCatalog(dir string, poolSize int) (*Catalog, error) {
-	if err := checkFormat(dir); err != nil {
+	return OpenCatalogLogged(dir, poolSize, nil)
+}
+
+// OpenCatalogLogged is OpenCatalog with every heap logging to l.
+func OpenCatalogLogged(dir string, poolSize int, l storage.Logger) (*Catalog, error) {
+	return openCatalog(dir, poolSize, l, 0)
+}
+
+func openCatalog(dir string, poolSize int, l storage.Logger, indexFanout int) (*Catalog, error) {
+	if err := CheckFormat(dir); err != nil {
 		return nil, err
 	}
-	c := &Catalog{dir: dir, poolSize: poolSize, tables: map[string]*TableInfo{}}
+	c := &Catalog{dir: dir, poolSize: poolSize, log: l, indexFanout: indexFanout,
+		tables: map[string]*TableInfo{}, indexes: map[string]*Index{}}
 	meta, err := c.openHeap("catalog.db", "catalog", metaSchema)
 	if err != nil {
 		return nil, err
 	}
 	c.meta = meta
 
-	it := meta.rows()
+	type idxDef struct{ name, table, column string }
+	var idxDefs []idxDef
+	it := meta.rows(nil)
 	for {
 		_, row, ok, err := it.Next()
 		if err != nil {
@@ -219,6 +288,10 @@ func OpenCatalog(dir string, poolSize int) (*Catalog, error) {
 		}
 		if !ok {
 			break
+		}
+		if table, column, ok := parseIndexDef(row[1].Str()); ok {
+			idxDefs = append(idxDefs, idxDef{row[0].Str(), table, column})
+			continue
 		}
 		cols, err := parseColumns(row[1].Str())
 		if err != nil {
@@ -230,6 +303,20 @@ func OpenCatalog(dir string, poolSize int) (*Catalog, error) {
 			return nil, err
 		}
 	}
+	// Indexes are rebuilt from the (already recovered) heaps.
+	for _, d := range idxDefs {
+		ti, ok := c.tables[d.table]
+		if !ok {
+			c.Close()
+			return nil, fmt.Errorf("execution: index %q on unknown table %q", d.name, d.table)
+		}
+		ix, err := c.openIndex(d.name, ti, d.column)
+		if err != nil {
+			c.Close()
+			return nil, fmt.Errorf("execution: rebuilding index %q: %w", d.name, err)
+		}
+		c.indexes[d.name] = ix
+	}
 	return c, nil
 }
 
@@ -239,7 +326,7 @@ func (c *Catalog) openHeap(file, name string, s *Schema) (*TableInfo, error) {
 		return nil, err
 	}
 	bp := storage.NewBufferPool(dm, c.poolSize)
-	heap, err := storage.OpenTableHeap(bp)
+	heap, err := storage.OpenTableHeapLogged(bp, c.log, file)
 	if err != nil {
 		dm.Close()
 		return nil, err
@@ -268,6 +355,9 @@ func (c *Catalog) CreateTable(name string, cols []Column) (*TableInfo, error) {
 	}
 	if _, ok := c.tables[name]; ok {
 		return nil, fmt.Errorf("execution: table %q already exists", name)
+	}
+	if _, ok := c.indexes[name]; ok {
+		return nil, fmt.Errorf("execution: %q is already an index name", name)
 	}
 	if len(cols) == 0 {
 		return nil, fmt.Errorf("execution: table %q has no columns", name)
@@ -354,7 +444,48 @@ func (c *Catalog) PinnedPages() int {
 	for _, ti := range c.tables {
 		n += ti.bp.NumPinnedPages()
 	}
+	for _, ix := range c.indexes {
+		n += ix.bp.NumPinnedPages()
+	}
 	return n
+}
+
+// Checkpoint writes every dirty heap page to disk and fsyncs the files, then
+// runs truncate (which empties the write-ahead log) before any heap can
+// change again. It holds the catalog lock and every table latch throughout:
+// every heap change happens under one of them, so no change can be logged
+// between a page's flush and the truncation (its record would be dropped
+// while the page on disk lacks the change).
+//
+// Transactions may be active: under MVCC an uncommitted version needs no
+// physical undo to stay invisible (its xmin is not committed in TXNLOG, and
+// its xmax stamps are ignored), so losing the log records of in-flight
+// transactions only leaves invisible garbage behind, never wrong answers.
+// Index files are derived data and are not flushed.
+func (c *Catalog) Checkpoint(truncate func() error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	all := make([]*TableInfo, 0, len(c.tables)+1)
+	for _, ti := range c.tables {
+		all = append(all, ti)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
+	if c.meta != nil {
+		all = append(all, c.meta)
+	}
+	for _, ti := range all {
+		ti.latch.Lock()
+		defer ti.latch.Unlock()
+	}
+	for _, ti := range all {
+		if err := ti.bp.FlushAll(); err != nil {
+			return err
+		}
+		if err := ti.dm.Sync(); err != nil {
+			return err
+		}
+	}
+	return truncate()
 }
 
 // Close flushes every pool and closes every file, returning the first error.
@@ -370,13 +501,25 @@ func (c *Catalog) Close() error {
 		all = append(all, c.meta)
 	}
 	for _, ti := range all {
+		// Hold the table latch so no statement still running changes a
+		// page while it is flushed (the pool forbids concurrent use here).
+		ti.latch.Lock()
 		if err := ti.bp.FlushAll(); err != nil && first == nil {
+			first = err
+		}
+		if err := ti.dm.Sync(); err != nil && first == nil {
 			first = err
 		}
 		if err := ti.dm.Close(); err != nil && first == nil {
 			first = err
 		}
+		// Index files are rebuilt at the next open: close without flushing.
+		for _, ix := range ti.indexes {
+			ix.dm.Close()
+		}
+		ti.indexes = nil
+		ti.latch.Unlock()
 	}
-	c.tables, c.meta = map[string]*TableInfo{}, nil
+	c.tables, c.meta, c.indexes = map[string]*TableInfo{}, nil, map[string]*Index{}
 	return first
 }

@@ -23,6 +23,13 @@ type CreateTable struct {
 	Columns []ColumnDef
 }
 
+// CreateIndex is CREATE INDEX name ON table (column).
+type CreateIndex struct {
+	Name   string
+	Table  string
+	Column string
+}
+
 // Insert is INSERT INTO table [(cols)] VALUES (...), (...).
 type Insert struct {
 	Table   string
@@ -56,7 +63,8 @@ type OrderItem struct {
 	Desc bool
 }
 
-// Select is SELECT items FROM t [JOIN u ON ...] [WHERE] [GROUP BY] [ORDER BY].
+// Select is SELECT items FROM t [JOIN u ON ...] [WHERE] [GROUP BY]
+// [ORDER BY] [AS OF csn].
 type Select struct {
 	Items   []SelectItem
 	From    TableRef
@@ -64,6 +72,7 @@ type Select struct {
 	Where   Expr
 	GroupBy []Expr
 	OrderBy []OrderItem
+	AsOf    *uint64 // AS OF <csn>: read the database as of that commit
 }
 
 // Assignment is one SET col = expr in UPDATE.
@@ -101,6 +110,7 @@ func (*Update) stmt()      {}
 func (*Delete) stmt()      {}
 func (*TxnStmt) stmt()     {}
 func (*CreateTable) stmt() {}
+func (*CreateIndex) stmt() {}
 func (*Insert) stmt()      {}
 func (*Select) stmt()      {}
 

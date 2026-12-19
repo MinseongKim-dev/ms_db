@@ -9,29 +9,64 @@ import (
 	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
+// ErrDurability wraps a failure to make a transaction's changes durable
+// (the WAL flush before its commit record). It comes from this machine's
+// storage, not from the statement.
+var ErrDurability = errors.New("execution: could not make changes durable")
+
 // ErrTxnAborted is returned by Exec on a transaction that an earlier error
 // already rolled back. Only Rollback is accepted afterwards.
 var ErrTxnAborted = errors.New("execution: transaction is aborted; ROLLBACK to continue")
 
-// Tx is an explicit transaction under strict 2PL. Use it from one goroutine.
+// readCtx is what a scan needs to read: a snapshot and, for a read inside a
+// transaction, that transaction (for SSI read tracking).
+type readCtx struct {
+	m    *transaction.Manager
+	snap transaction.Snapshot
+	tx   *transaction.Txn // nil for read-only snapshots (AS OF, planner)
+}
+
+func (rc *readCtx) visible(xmin, xmax transaction.TxnID) bool {
+	return rc.m.Visible(rc.snap, xmin, xmax)
+}
+
+func (rc *readCtx) onRead(table string) error {
+	if rc.tx == nil {
+		return nil
+	}
+	return rc.m.RecordRead(rc.tx, table)
+}
+
+// latestRC reads everything committed so far, outside any transaction.
+func (db *DB) latestRC() *readCtx { return &readCtx{m: db.txm, snap: db.txm.Latest()} }
+
+// Tx is a transaction under MVCC with serializable snapshot isolation. It
+// reads the snapshot taken at Begin plus its own writes; readers never wait.
+// Use it from one goroutine.
 //
-// Any error from Exec rolls the whole transaction back at once (as
-// PostgreSQL does), so a statement that failed halfway never leaves partial
-// writes behind. When the error wraps transaction.ErrDeadlock, retrying the
+// Any error from Exec aborts the whole transaction at once (as PostgreSQL
+// does). When the error wraps transaction.ErrSerialization, retrying the
 // work in a new transaction is safe.
 type Tx struct {
 	db     *DB
 	t      *transaction.Txn
-	failed error // set once an error rolled the transaction back
-	done   bool  // committed or rolled back by the caller
+	csn    transaction.CSN // set by a successful Commit
+	failed error           // set once an error aborted the transaction
+	done   bool            // committed or rolled back by the caller
 }
 
-// Begin starts a transaction.
-func (db *DB) Begin() *Tx { return &Tx{db: db, t: db.txm.Begin()} }
-
-func (tx *Tx) lock(r transaction.Resource, m transaction.Mode) error {
-	return tx.db.txm.Lock(tx.t, r, m)
+// Begin starts a transaction. If it cannot start (the status log is closed
+// or broken), the returned Tx is already failed: Exec and Commit return the
+// cause.
+func (db *DB) Begin() *Tx {
+	t, err := db.txm.Begin()
+	if err != nil {
+		return &Tx{db: db, failed: err}
+	}
+	return &Tx{db: db, t: t}
 }
+
+func (tx *Tx) rc() *readCtx { return &readCtx{m: tx.db.txm, snap: tx.t.Snapshot(), tx: tx.t} }
 
 // Exec runs one statement inside the transaction. CREATE TABLE takes effect
 // immediately and is not undone by Rollback.
@@ -40,14 +75,14 @@ func (tx *Tx) Exec(query string) (*Result, error) {
 	case tx.done:
 		return nil, fmt.Errorf("execution: transaction already finished")
 	case tx.failed != nil:
-		return nil, ErrTxnAborted
+		return nil, fmt.Errorf("%w: %w", ErrTxnAborted, tx.failed)
 	}
 	res, err := tx.exec(query)
 	if err != nil {
 		tx.failed = err
-		if aerr := tx.db.txm.Abort(tx.t); aerr != nil {
-			err = fmt.Errorf("%w (rollback also failed: %v)", err, aerr)
-		}
+		// The manager may already have aborted t (SSI); either way it ends
+		// aborted. Its versions need no undo: they are invisible.
+		tx.db.txm.Abort(tx.t)
 		return nil, err
 	}
 	return res, nil
@@ -61,6 +96,8 @@ func (tx *Tx) exec(query string) (*Result, error) {
 	switch s := st.(type) {
 	case *sql.CreateTable:
 		return tx.db.createTable(s)
+	case *sql.CreateIndex:
+		return tx.db.createIndex(s)
 	case *sql.Insert:
 		return tx.db.insert(tx, s)
 	case *sql.Update:
@@ -68,36 +105,68 @@ func (tx *Tx) exec(query string) (*Result, error) {
 	case *sql.Delete:
 		return tx.db.delete(tx, s)
 	case *sql.Select:
-		plan, names, err := tx.db.planSelectTx(tx, s)
-		if err != nil {
-			return nil, err
+		if s.AsOf != nil {
+			return nil, fmt.Errorf("execution: AS OF is not allowed inside a transaction")
 		}
-		rows, err := Collect(plan)
-		if err != nil {
-			return nil, err
-		}
-		return &Result{Columns: names, Rows: rows}, nil
+		return tx.db.runSelect(tx.rc(), s)
 	case *sql.TxnStmt:
 		return nil, fmt.Errorf("execution: use a Session for BEGIN/COMMIT/ROLLBACK")
 	}
 	return nil, fmt.Errorf("execution: unsupported statement %T", st)
 }
 
-// Commit applies pending deletes and releases every lock. Committing a
-// transaction that an error already rolled back returns that error.
+func (db *DB) runSelect(rc *readCtx, s *sql.Select) (*Result, error) {
+	plan, names, err := db.planSelectRC(rc, s)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := Collect(plan)
+	if err != nil {
+		return nil, err
+	}
+	return &Result{Columns: names, Rows: rows}, nil
+}
+
+// Commit commits the transaction. It fails with an error wrapping
+// transaction.ErrSerialization if SSI finds the transaction is a pivot of a
+// dangerous structure; the transaction is then aborted. Committing a
+// transaction that an error already aborted returns that error.
 func (tx *Tx) Commit() error {
 	if tx.done {
 		return fmt.Errorf("execution: transaction already finished")
 	}
 	tx.done = true
 	if tx.failed != nil {
-		return fmt.Errorf("%w: %v", ErrTxnAborted, tx.failed)
+		return fmt.Errorf("%w: %w", ErrTxnAborted, tx.failed)
 	}
-	return tx.db.txm.Commit(tx.t)
+	// Write-ahead: every heap change of this transaction must be durable
+	// before the commit record (the commit point) is written, or a crash
+	// right after commit would lose committed data that redo cannot replay.
+	if tx.db.wal != nil {
+		if err := tx.db.wal.Flush(); err != nil {
+			tx.db.txm.Abort(tx.t)
+			return fmt.Errorf("%w: flushing WAL before commit: %w", ErrDurability, err)
+		}
+	}
+	csn, err := tx.db.txm.Commit(tx.t)
+	tx.csn = csn
+	return err
 }
 
-// Rollback undoes every write and releases every lock. It is a no-op on a
-// transaction an error already rolled back.
+// SetApplyIndex tags the transaction with a replicated-log index, stored
+// atomically with its commit (see transaction.Txn.SetApplyIndex).
+func (tx *Tx) SetApplyIndex(idx uint64) {
+	if tx.t != nil {
+		tx.t.SetApplyIndex(idx)
+	}
+}
+
+// CSN is the commit sequence number of a committed transaction (0 before
+// a successful Commit). AS OF CSN reads the database as of this commit.
+func (tx *Tx) CSN() transaction.CSN { return tx.csn }
+
+// Rollback aborts the transaction. It is a no-op on a transaction an error
+// already aborted.
 func (tx *Tx) Rollback() error {
 	if tx.done {
 		return fmt.Errorf("execution: transaction already finished")
@@ -109,31 +178,10 @@ func (tx *Tx) Rollback() error {
 	return tx.db.txm.Abort(tx.t)
 }
 
-// insertRow appends an encoded tuple, X-locks the new row and registers an
-// undo that removes it. The caller holds IX (or stronger) on the table.
+// insertRow appends a version created by this transaction. The caller has
+// recorded the table write for SSI.
 func (tx *Tx) insertRow(ti *TableInfo, b []byte) (storage.RID, error) {
-	rid, err := ti.insertEncoded(b)
-	if err != nil {
-		return rid, err
-	}
-	// Register the undo before locking: if the lock call failed, the row
-	// would otherwise survive the rollback.
-	tx.t.OnAbort(func() error { return ti.remove(rid) })
-	return rid, tx.lock(transaction.RowResource(ti.Name, rid), transaction.X)
-}
-
-// deleteRow X-locks the row and flags it deleted. The flag is cleared again
-// on abort; on commit the row is removed physically.
-func (tx *Tx) deleteRow(ti *TableInfo, rid storage.RID) error {
-	if err := tx.lock(transaction.RowResource(ti.Name, rid), transaction.X); err != nil {
-		return err
-	}
-	if err := ti.setDeleted(rid, true); err != nil {
-		return err
-	}
-	tx.t.OnAbort(func() error { return ti.setDeleted(rid, false) })
-	tx.t.OnCommit(func() error { return ti.remove(rid) })
-	return nil
+	return ti.insertVersion(tx.t.ID(), b)
 }
 
 type matchedRow struct {
@@ -141,10 +189,13 @@ type matchedRow struct {
 	row Tuple
 }
 
-// matchRows takes SIX on the table (read every row, X-lock those changed)
-// and collects every live row satisfying where, before anything is written.
-// Collecting first is what stops an UPDATE from meeting the rows it has
-// just inserted again later in the same scan (the Halloween problem).
+// matchRows records an SSI read (and, if any row matches, a write) of the
+// table, then collects
+// every version visible to the transaction that satisfies where, before
+// anything is written. Collecting first is what stops an UPDATE from
+// meeting the versions it has just inserted again later in the same scan
+// (the Halloween problem); the new versions are visible to this
+// transaction as its own writes.
 func (tx *Tx) matchRows(ti *TableInfo, where sql.Expr) ([]matchedRow, error) {
 	var pred Expr
 	if where != nil {
@@ -153,17 +204,31 @@ func (tx *Tx) matchRows(ti *TableInfo, where sql.Expr) ([]matchedRow, error) {
 			return nil, err
 		}
 	}
-	if err := tx.lock(transaction.TableResource(ti.Name), transaction.SIX); err != nil {
+	rc := tx.rc()
+	if err := rc.onRead(ti.Name); err != nil {
 		return nil, err
 	}
 	var out []matchedRow
-	it := ti.rows()
+	it, err := ti.source(rc.visible, ti.Name, where)
+	if err != nil {
+		return nil, err
+	}
 	for {
 		rid, t, ok, err := it.Next()
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
+			// A statement that changes nothing writes nothing: recording a
+			// write anyway would make every concurrent writer of the table
+			// a conflict even when no row is shared. The order of the read
+			// and the write record does not matter for SSI: the edge forms
+			// whichever comes second.
+			if len(out) > 0 {
+				if err := tx.db.txm.RecordWrite(tx.t, ti.Name); err != nil {
+					return nil, err
+				}
+			}
 			return out, nil
 		}
 		if pred != nil {
@@ -184,9 +249,8 @@ func scanSchema(ti *TableInfo) *Schema {
 	return NewSeqScan(ti, ti.Name).Schema()
 }
 
-// update replaces each matching row with a new version: the old row is
-// flagged deleted and the new one inserted, so both changes can be undone
-// independently of where the new version lands.
+// update supersedes each matching version: xmax is stamped on the old one
+// (failing on a write-write conflict) and a new version is appended.
 func (db *DB) update(tx *Tx, s *sql.Update) (*Result, error) {
 	ti, err := db.cat.Table(s.Table)
 	if err != nil {
@@ -228,7 +292,7 @@ func (db *DB) update(tx *Tx, s *sql.Update) (*Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := tx.deleteRow(ti, m.rid); err != nil {
+		if err := ti.stampXmax(db.txm, tx.t, m.rid); err != nil {
 			return nil, err
 		}
 		if _, err := tx.insertRow(ti, b); err != nil {
@@ -248,7 +312,7 @@ func (db *DB) delete(tx *Tx, s *sql.Delete) (*Result, error) {
 		return nil, err
 	}
 	for _, m := range rows {
-		if err := tx.deleteRow(ti, m.rid); err != nil {
+		if err := ti.stampXmax(db.txm, tx.t, m.rid); err != nil {
 			return nil, err
 		}
 	}
@@ -267,6 +331,9 @@ type Session struct {
 func (db *DB) Session() *Session { return &Session{db: db} }
 
 // Exec runs one statement, handling BEGIN, COMMIT and ROLLBACK itself.
+// InTxn reports whether the session has an open transaction.
+func (s *Session) InTxn() bool { return s.tx != nil }
+
 func (s *Session) Exec(query string) (*Result, error) {
 	st, err := sql.Parse(query)
 	if err != nil {
@@ -296,7 +363,8 @@ func (s *Session) Exec(query string) (*Result, error) {
 		tx := s.tx
 		s.tx = nil
 		if tc.Op == sql.TxnCommit {
-			return &Result{}, tx.Commit()
+			err := tx.Commit()
+			return &Result{CommitCSN: tx.CSN()}, err
 		}
 		return &Result{}, tx.Rollback()
 	}
