@@ -186,3 +186,36 @@ func TestLocalReadsKeepCSNsAligned(t *testing.T) {
 		}
 	}
 }
+
+// A restarted node keeps its copy (crash-safe engine, not a wiped
+// directory): even cut off from the cluster it answers from its own state
+// at once, and when it rejoins it applies each missing entry exactly once
+// (entries up to the apply index in its commit records are skipped).
+func TestReplicatedRestartKeepsLocalState(t *testing.T) {
+	c := newSQLCluster(t, 3)
+	c.exec("CREATE TABLE kv (k INT, v INT)")
+	for i := 1; i <= 5; i++ {
+		c.exec(fmt.Sprintf("INSERT INTO kv VALUES (%d, %d)", i, i))
+	}
+	c.waitConverged("5 15")
+
+	f := -1
+	for i, r := range c.nodes {
+		if !r.IsLeader() {
+			f = i
+			break
+		}
+	}
+	c.crash(f)
+	c.net.Connect(f, false)
+	c.start(f)
+	if got := c.localSum(f); got != "5 15" {
+		t.Fatalf("restarted node holds %q before hearing from anyone, want 5 15", got)
+	}
+	c.exec("INSERT INTO kv VALUES (6, 6)") // committed by the other two
+	c.net.Connect(f, true)
+	c.waitConverged("6 21") // re-applying old entries would double-count
+	if applied := c.nodes[f].Local().AppliedIndex(); applied == 0 {
+		t.Fatal("no apply index recorded")
+	}
+}

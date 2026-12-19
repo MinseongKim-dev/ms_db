@@ -404,3 +404,27 @@ func TestSSIReadOnlyAnomalySurvivesPruning(t *testing.T) {
 		t.Fatalf("read-only anomaly committed (err=%v): T0 < T1 < T2 < T0", err)
 	}
 }
+
+// The apply index travels in the commit record: only committed
+// transactions advance it, and it survives a restart.
+func TestApplyIndexInCommitRecord(t *testing.T) {
+	m, path := openMgr(t)
+	a := begin(t, m)
+	a.SetApplyIndex(5)
+	mustCommit(t, m, a)
+	b := begin(t, m)
+	b.SetApplyIndex(9)
+	m.Abort(b) // aborted: does not count
+	if got := m.AppliedIndex(); got != 5 {
+		t.Fatalf("AppliedIndex = %d, want 5", got)
+	}
+	m.Close()
+	m2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	if got := m2.AppliedIndex(); got != 5 {
+		t.Fatalf("after reopen AppliedIndex = %d, want 5", got)
+	}
+}

@@ -9,7 +9,7 @@
 - **Transports:**
   - `Network` simulates an in-process network for tests: it disconnects nodes, partitions them, and drops, delays and reorders messages. Messages are copied with gob, so nodes never share memory.
   - `RPCTransport`/`Serve` run Raft over net/rpc between processes.
-- **`Replicated`:** every statement, reads included, goes through the log, so reads are linearizable. Every node executes statements in log order, which keeps all copies identical. `Local().Query` is a stale read of a node's own copy that leaves no trace.
+- **`Replicated`:** every statement, reads included, goes through the log, so reads are linearizable. Every node executes statements in log order, which keeps all copies identical. `Local().Query` is a stale read of a node's own copy that leaves no trace. Each node's copy is an `engine.Open` database (WAL + ARIES), and each applied write commits with its Raft index in the TXNLOG commit record, in the same fsync as the commit itself. After a restart the node skips entries up to that index instead of replaying from the start, so no entry is applied twice. A storage or durability error while applying stops the node (fail-stop) rather than letting its copy diverge.
 
 **Tests:** the harness, written in the style of MIT 6.824, checks state machine safety on every applied entry. The tests cover:
 - elections, including re-election after a leader is lost and many elections under random disconnects

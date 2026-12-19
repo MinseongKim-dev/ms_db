@@ -440,3 +440,25 @@ func TestAbortedCommitKeepsRetrySignal(t *testing.T) {
 	}
 	t1.Commit()
 }
+
+// An UPDATE that matches no row writes nothing, so it must not conflict
+// with a concurrent writer of the same table.
+func TestNoMatchUpdateDoesNotConflict(t *testing.T) {
+	db := openDB(t, t.TempDir(), JoinAuto)
+	defer db.Close()
+	exec(t, db, "CREATE TABLE t (k INT, v INT)")
+	exec(t, db, "INSERT INTO t VALUES (1, 0)")
+	t1, t2 := db.Begin(), db.Begin()
+	if _, err := t1.Exec("UPDATE t SET v = 1 WHERE k = 1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := t2.Exec("UPDATE t SET v = 2 WHERE k = 999"); err != nil {
+		t.Fatalf("zero-row update conflicted: %v", err)
+	}
+	if err := t1.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := t2.Commit(); err != nil {
+		t.Fatalf("zero-row update failed to commit: %v", err)
+	}
+}

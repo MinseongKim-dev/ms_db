@@ -1,6 +1,7 @@
 // Command msdb runs MS_DB tools. With --studio it serves the Glass-Box
 // Studio on a demo index; with --cluster it runs one node of a
-// Raft-replicated SQL cluster.
+// Raft-replicated SQL cluster; with only --data it serves one crash-safe
+// database over HTTP (and stdin with --repl).
 package main
 
 import (
@@ -24,8 +25,9 @@ func main() {
 	internal := flag.Int("internal", 4, "B+Tree max keys per internal node")
 	clusterID := flag.Int("cluster-id", -1, "this node's index in --cluster")
 	clusterPeers := flag.String("cluster", "", "comma-separated Raft addresses of every node")
-	httpAddr := flag.String("http", "127.0.0.1:8001", "SQL HTTP listen address (cluster mode)")
-	dataDir := flag.String("data", "", "data directory (cluster mode)")
+	httpAddr := flag.String("http", "127.0.0.1:8001", "SQL HTTP listen address (single-node or cluster mode)")
+	dataDir := flag.String("data", "", "data directory (single-node or cluster mode)")
+	repl := flag.Bool("repl", false, "also read SQL from stdin (single-node mode)")
 	flag.Parse()
 
 	if *clusterPeers != "" {
@@ -37,8 +39,15 @@ func main() {
 		}
 		return
 	}
+	if *dataDir != "" && !*studioMode {
+		if err := runSingle(*httpAddr, *dataDir, *repl); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if !*studioMode {
 		fmt.Fprintln(os.Stderr, "usage: msdb --studio [--addr host:port] [--pool N] [--leaf N] [--internal N]")
+		fmt.Fprintln(os.Stderr, "       msdb --data DIR [--http host:port] [--repl]")
 		fmt.Fprintln(os.Stderr, "       msdb --cluster a,b,c --cluster-id N --http host:port --data DIR")
 		os.Exit(2)
 	}

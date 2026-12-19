@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -132,6 +133,9 @@ func (db *DB) Query(query string) (*Result, error) {
 // walHeaderSize is the size of an empty write-ahead log (recovery's header).
 const walHeaderSize = 16
 
+// AppliedIndex is the highest replicated-log index recorded by a commit.
+func (db *DB) AppliedIndex() uint64 { return db.txm.AppliedIndex() }
+
 // ActiveTxns counts transactions that have neither committed nor aborted.
 func (db *DB) ActiveTxns() int { return db.txm.NumActive() }
 
@@ -148,6 +152,21 @@ func (db *DB) Catalog() *Catalog { return db.cat }
 // rolling back on any error. A SELECT ... AS OF runs on that past snapshot
 // without a transaction. Transaction control statements need a Session.
 func (db *DB) Exec(query string) (*Result, error) {
+	// An autocommit statement that fails on a serialization conflict was
+	// rolled back entirely, so running it again is safe: retry a few times
+	// before reporting the conflict.
+	var res *Result
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		res, err = db.execOnce(query)
+		if !errors.Is(err, transaction.ErrSerialization) {
+			return res, err
+		}
+	}
+	return res, err
+}
+
+func (db *DB) execOnce(query string) (*Result, error) {
 	if st, err := sql.Parse(query); err == nil {
 		if sel, ok := st.(*sql.Select); ok && sel.AsOf != nil {
 			snap, err := db.txm.SnapshotAt(transaction.CSN(*sel.AsOf))

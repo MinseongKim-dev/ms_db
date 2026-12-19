@@ -18,8 +18,12 @@ Glass-Box Studio (`studio/` + `web/`) shows the buffer pool frames, the B+Tree a
 go test -race ./...    # every test, including crash injection and network partitions
 make studio            # Glass-Box Studio at http://127.0.0.1:7461
 
-# a 3-node replicated SQL cluster (three processes)
+# one crash-safe database (WAL + ARIES), over HTTP and an interactive SQL prompt
 go build -o bin/msdb ./cmd/msdb
+bin/msdb --data /tmp/db --http 127.0.0.1:8000 --repl
+curl -d 'SELECT * FROM kv' 127.0.0.1:8000/sql   # autocommit; 409 after repeated serialization failures
+
+# a 3-node replicated SQL cluster (three processes)
 P=127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003
 bin/msdb --cluster $P --cluster-id 0 --http 127.0.0.1:8001 --data /tmp/n0 &
 bin/msdb --cluster $P --cluster-id 1 --http 127.0.0.1:8002 --data /tmp/n1 &
@@ -40,7 +44,8 @@ curl -d 'SELECT * FROM kv'               127.0.0.1:8002/local  # that node's own
 
 ```
 consensus.Replicated ── Raft log ──> every node applies SQL in log order
-        │
+        │                                 (the commit record stores the Raft index,
+        │                                  so a restart resumes after it)
 engine.Open ── recovery.Recover (ARIES) ──> execution.DB (+ WAL)
                                               ├─ sql parser → planner → Volcano executors
                                               ├─ transaction.Manager (MVCC/SSI, TXNLOG)
@@ -54,5 +59,6 @@ Packages may only import downward: storage → transaction/execution → recover
 - **Storage:** no vacuum, so old row versions accumulate.
 - **Indexes:** the B+Tree is not used by SQL yet and is not WAL-logged.
 - **Recovery:** no fuzzy checkpoints; the log only shrinks at a clean shutdown.
-- **Raft:** no snapshots or membership changes, and a restarted node rebuilds its copy by replaying the whole log.
+- **Raft:** no snapshots or membership changes. A restarted node keeps its copy (each node is a crash-safe engine) and applies only entries after the Raft index in its last commit record, but the Raft log itself is never compacted.
+- **Cluster clients:** no exactly-once deduplication, so a client that retries after a timeout may apply a write twice; multi-statement transactions are only available on a single node.
 - **SSI:** read tracking is per table, so transactions that touch different rows of the same table can still abort each other.

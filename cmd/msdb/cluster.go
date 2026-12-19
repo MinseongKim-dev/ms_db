@@ -76,14 +76,7 @@ func runCluster(id int, peers, httpAddr, dataDir string) error {
 		case err != nil:
 			status, resp.Error = http.StatusUnprocessableEntity, err.Error()
 		default:
-			resp.Columns, resp.RowsAffected = res.Columns, res.RowsAffected
-			for _, row := range res.Rows {
-				out := make([]string, len(row))
-				for i, v := range row {
-					out[i] = v.String()
-				}
-				resp.Rows = append(resp.Rows, out)
-			}
+			fillResult(&resp, res)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -103,13 +96,7 @@ func runCluster(id int, peers, httpAddr, dataDir string) error {
 			resp.Error = err.Error()
 			w.WriteHeader(http.StatusUnprocessableEntity)
 		} else {
-			for _, row := range res.Rows {
-				out := make([]string, len(row))
-				for i, v := range row {
-					out[i] = v.String()
-				}
-				resp.Rows = append(resp.Rows, out)
-			}
+			fillResult(&resp, res)
 		}
 		json.NewEncoder(w).Encode(resp)
 	})

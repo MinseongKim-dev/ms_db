@@ -9,6 +9,11 @@ import (
 	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
+// ErrDurability wraps a failure to make a transaction's changes durable
+// (the WAL flush before its commit record). It comes from this machine's
+// storage, not from the statement.
+var ErrDurability = errors.New("execution: could not make changes durable")
+
 // ErrTxnAborted is returned by Exec on a transaction that an earlier error
 // already rolled back. Only Rollback is accepted afterwards.
 var ErrTxnAborted = errors.New("execution: transaction is aborted; ROLLBACK to continue")
@@ -138,12 +143,20 @@ func (tx *Tx) Commit() error {
 	if tx.db.wal != nil {
 		if err := tx.db.wal.Flush(); err != nil {
 			tx.db.txm.Abort(tx.t)
-			return fmt.Errorf("execution: flushing WAL before commit: %w", err)
+			return fmt.Errorf("%w: flushing WAL before commit: %w", ErrDurability, err)
 		}
 	}
 	csn, err := tx.db.txm.Commit(tx.t)
 	tx.csn = csn
 	return err
+}
+
+// SetApplyIndex tags the transaction with a replicated-log index, stored
+// atomically with its commit (see transaction.Txn.SetApplyIndex).
+func (tx *Tx) SetApplyIndex(idx uint64) {
+	if tx.t != nil {
+		tx.t.SetApplyIndex(idx)
+	}
 }
 
 // CSN is the commit sequence number of a committed transaction (0 before
@@ -174,7 +187,8 @@ type matchedRow struct {
 	row Tuple
 }
 
-// matchRows records an SSI read and a write of the table, then collects
+// matchRows records an SSI read (and, if any row matches, a write) of the
+// table, then collects
 // every version visible to the transaction that satisfies where, before
 // anything is written. Collecting first is what stops an UPDATE from
 // meeting the versions it has just inserted again later in the same scan
@@ -192,9 +206,6 @@ func (tx *Tx) matchRows(ti *TableInfo, where sql.Expr) ([]matchedRow, error) {
 	if err := rc.onRead(ti.Name); err != nil {
 		return nil, err
 	}
-	if err := tx.db.txm.RecordWrite(tx.t, ti.Name); err != nil {
-		return nil, err
-	}
 	var out []matchedRow
 	it := ti.rows(rc.visible)
 	for {
@@ -203,6 +214,16 @@ func (tx *Tx) matchRows(ti *TableInfo, where sql.Expr) ([]matchedRow, error) {
 			return nil, err
 		}
 		if !ok {
+			// A statement that changes nothing writes nothing: recording a
+			// write anyway would make every concurrent writer of the table
+			// a conflict even when no row is shared. The order of the read
+			// and the write record does not matter for SSI: the edge forms
+			// whichever comes second.
+			if len(out) > 0 {
+				if err := tx.db.txm.RecordWrite(tx.t, ti.Name); err != nil {
+					return nil, err
+				}
+			}
 			return out, nil
 		}
 		if pred != nil {

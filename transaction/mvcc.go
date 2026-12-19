@@ -104,11 +104,19 @@ type Txn struct {
 	// still a potential pivot: dropping the fact lets the read-only anomaly
 	// (Fekete et al.) through. PostgreSQL keeps the same flag.
 	outToCommitted bool
+	applyIdx       uint64          // replicated-log index this txn applies (0: none)
 	wrote          map[string]bool // tables written
 }
 
 func (t *Txn) ID() TxnID          { return t.id }
 func (t *Txn) Snapshot() Snapshot { return t.snap }
+
+// SetApplyIndex tags t with the index of the replicated-log entry it
+// applies. The index is written into t's commit record, so "entry applied"
+// and "its effects committed" become durable together: after a crash a
+// replica resumes exactly after the last committed entry, never applying
+// one twice or skipping one. Use it from t's goroutine before Commit.
+func (t *Txn) SetApplyIndex(idx uint64) { t.applyIdx = idx }
 
 func (t *Txn) State() State {
 	t.m.mu.Lock()
@@ -137,6 +145,7 @@ type Manager struct {
 	nextID   TxnID
 	reserved TxnID // IDs below this are reserved in the log
 	lastCSN  CSN
+	applied  uint64 // highest apply index in a commit record
 	status   map[TxnID]status
 	active   map[*Txn]bool
 	// committed transactions still needed for SSI: some active transaction
@@ -206,8 +215,11 @@ func (m *Manager) load(path string) error {
 			}
 		}
 		switch {
-		case len(fields) == 3 && fields[0] == "c":
+		case (len(fields) == 3 || len(fields) == 4) && fields[0] == "c":
 			id, csn := TxnID(nums[0]), CSN(nums[1])
+			if len(fields) == 4 && nums[2] > m.applied {
+				m.applied = nums[2]
+			}
 			m.status[id] = status{Committed, csn}
 			if csn > m.lastCSN {
 				m.lastCSN = csn
@@ -302,6 +314,14 @@ func (m *Manager) Begin() (*Txn, error) {
 	m.status[t.id] = status{state: Active}
 	m.active[t] = true
 	return t, nil
+}
+
+// AppliedIndex is the highest replicated-log index recorded by a committed
+// transaction (see Txn.SetApplyIndex), 0 if none.
+func (m *Manager) AppliedIndex() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.applied
 }
 
 // LastCSN is the CSN of the most recent commit.
@@ -493,7 +513,11 @@ func (m *Manager) Commit(t *Txn) (CSN, error) {
 		return 0, fmt.Errorf("%w: read/write dependency cycle at commit", ErrSerialization)
 	}
 	csn := m.lastCSN + 1
-	if err := m.appendRecord(fmt.Sprintf("c %d %d\n", t.id, csn)); err != nil {
+	rec := fmt.Sprintf("c %d %d\n", t.id, csn)
+	if t.applyIdx > 0 {
+		rec = fmt.Sprintf("c %d %d %d\n", t.id, csn, t.applyIdx)
+	}
+	if err := m.appendRecord(rec); err != nil {
 		m.abortLocked(t)
 		return 0, fmt.Errorf("transaction: writing commit record: %w", err)
 	}
@@ -503,6 +527,9 @@ func (m *Manager) Commit(t *Txn) (CSN, error) {
 	// may or may not survive), so the error says so and the log is poisoned.
 	syncErr := m.log.Sync()
 	m.lastCSN = csn
+	if t.applyIdx > m.applied {
+		m.applied = t.applyIdx
+	}
 	t.state, t.csn = Committed, csn
 	m.status[t.id] = status{Committed, csn}
 	delete(m.active, t)
