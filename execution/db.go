@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 
 	"github.com/MinseongKim-dev/ms_db/execution/sql"
+	"github.com/MinseongKim-dev/ms_db/storage"
 	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
@@ -25,6 +26,18 @@ type Options struct {
 	PoolSize  int           // frames per table file (default 64)
 	Join      JoinAlgorithm // default JoinAuto
 	BlockSize int           // left rows per nested-loop block (default 128)
+
+	// WAL, if set, receives every heap change; commits flush it before the
+	// commit record is written. The engine package supplies it after
+	// running crash recovery. nil: no write-ahead logging.
+	WAL WAL
+}
+
+// WAL is the write-ahead log as execution needs it.
+type WAL interface {
+	storage.Logger
+	// Flush makes every appended record durable.
+	Flush() error
 }
 
 // Result is the outcome of one statement.
@@ -44,6 +57,7 @@ type Result struct {
 type DB struct {
 	cat  *Catalog
 	txm  *transaction.Manager
+	wal  WAL // nil: no write-ahead logging
 	opts Options
 }
 
@@ -51,7 +65,7 @@ type DB struct {
 func Open(dir string, opts *Options) (*DB, error) {
 	o := Options{PoolSize: 64, BlockSize: 128}
 	if opts != nil {
-		o.Join = opts.Join
+		o.Join, o.WAL = opts.Join, opts.WAL
 		if opts.PoolSize > 0 {
 			o.PoolSize = opts.PoolSize
 		}
@@ -59,7 +73,11 @@ func Open(dir string, opts *Options) (*DB, error) {
 			o.BlockSize = opts.BlockSize
 		}
 	}
-	cat, err := OpenCatalog(dir, o.PoolSize)
+	var logger storage.Logger
+	if o.WAL != nil {
+		logger = o.WAL
+	}
+	cat, err := OpenCatalogLogged(dir, o.PoolSize, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +86,7 @@ func Open(dir string, opts *Options) (*DB, error) {
 		cat.Close()
 		return nil, err
 	}
-	return &DB{cat: cat, txm: txm, opts: o}, nil
+	return &DB{cat: cat, txm: txm, wal: o.WAL, opts: o}, nil
 }
 
 // Close flushes and closes every table and the transaction status log.
@@ -126,6 +144,13 @@ func (db *DB) createTable(s *sql.CreateTable) (*Result, error) {
 	}
 	if _, err := db.cat.CreateTable(s.Name, cols); err != nil {
 		return nil, err
+	}
+	// DDL is not transactional: make the catalog entry durable at once, or
+	// a crash could forget a table whose file and rows survive.
+	if db.wal != nil {
+		if err := db.wal.Flush(); err != nil {
+			return nil, err
+		}
 	}
 	return &Result{}, nil
 }

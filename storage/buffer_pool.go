@@ -55,6 +55,10 @@ type BufferPool struct {
 	free      []int                 // frames holding no page
 	lru       *list.List            // unpinned frames; front = most recently unpinned
 	lruElem   map[int]*list.Element // frame index -> its element in lru
+
+	// beforeWrite runs before a dirty page is written to disk (the WAL
+	// rule: flush the log up to the page's LSN first). nil: no hook.
+	beforeWrite func(data []byte) error
 }
 
 // NewBufferPool creates a pool of size frames over dm.
@@ -76,6 +80,11 @@ func NewBufferPool(dm *DiskManager, size int) *BufferPool {
 	}
 	return bp
 }
+
+// SetBeforeWrite installs fn to run before every write-back of a dirty
+// page, with the page's data. A write-ahead log uses it to enforce the WAL
+// rule. Call it before the pool is shared.
+func (bp *BufferPool) SetBeforeWrite(fn func(data []byte) error) { bp.beforeWrite = fn }
 
 // SetTelemetry attaches an event bus (nil detaches). Call it before the pool
 // is used concurrently.
@@ -231,6 +240,11 @@ func (bp *BufferPool) takeFrame() (int, error) {
 func (bp *BufferPool) writeBack(p *Page) error {
 	if !p.dirty {
 		return nil
+	}
+	if bp.beforeWrite != nil {
+		if err := bp.beforeWrite(p.data); err != nil {
+			return err
+		}
 	}
 	if err := bp.dm.WritePage(p.id, p.data); err != nil {
 		return err

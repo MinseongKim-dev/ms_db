@@ -114,6 +114,9 @@ func (dm *DiskManager) ReadPage(id PageID, buf []byte) error {
 	return nil
 }
 
+// Sync flushes the file to stable storage.
+func (dm *DiskManager) Sync() error { return dm.file.Sync() }
+
 // Close closes the underlying file.
 func (dm *DiskManager) Close() error {
 	return dm.file.Close()

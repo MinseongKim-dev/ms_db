@@ -132,6 +132,15 @@ func (tx *Tx) Commit() error {
 	if tx.failed != nil {
 		return fmt.Errorf("%w: %v", ErrTxnAborted, tx.failed)
 	}
+	// Write-ahead: every heap change of this transaction must be durable
+	// before the commit record (the commit point) is written, or a crash
+	// right after commit would lose committed data that redo cannot replay.
+	if tx.db.wal != nil {
+		if err := tx.db.wal.Flush(); err != nil {
+			tx.db.txm.Abort(tx.t)
+			return fmt.Errorf("execution: flushing WAL before commit: %w", err)
+		}
+	}
 	csn, err := tx.db.txm.Commit(tx.t)
 	tx.csn = csn
 	return err

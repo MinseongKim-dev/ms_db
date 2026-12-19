@@ -86,7 +86,7 @@ func (ti *TableInfo) insertVersion(xmin transaction.TxnID, b []byte) (storage.RI
 	}
 	ti.latch.Lock()
 	defer ti.latch.Unlock()
-	return ti.Heap.Insert(row)
+	return ti.Heap.InsertTxn(uint64(xmin), row)
 }
 
 // stampXmax marks the version at rid deleted by t. Reading the current xmax,
@@ -103,7 +103,7 @@ func (ti *TableInfo) stampXmax(m *transaction.Manager, t *transaction.Txn, rid s
 		return err
 	}
 	setRowXmax(row, t.ID())
-	return ti.Heap.Overwrite(rid, row)
+	return ti.Heap.OverwriteTxn(uint64(t.ID()), rid, row)
 }
 
 // rowIter returns the versions vis accepts, in RID order, taking the latch
@@ -166,7 +166,8 @@ func (ti *TableInfo) count(vis visibility) (int, error) {
 // Each file gets its own BufferPool of poolSize frames, because a
 // BufferPool serves exactly one DiskManager.
 type Catalog struct {
-	mu       sync.RWMutex // guards tables
+	mu       sync.RWMutex   // guards tables
+	log      storage.Logger // nil: no write-ahead logging
 	dir      string
 	poolSize int
 	meta     *TableInfo
@@ -184,7 +185,8 @@ var (
 //	1  Phase 2: rows are bare encoded tuples (no FORMAT file)
 //	2  Phase 3a: one header byte (delete flag) before each tuple
 //	3  Phase 3b: xmin/xmax version header (16 bytes); TXNLOG status log
-const formatVersion = 3
+//	4  Phase 4: pageLSN in every heap page header; WAL file
+const formatVersion = 4
 
 const formatFile = "FORMAT"
 
@@ -192,8 +194,9 @@ const formatFile = "FORMAT"
 // There is no migration: the files would otherwise be misread silently.
 var ErrIncompatibleFormat = errors.New("execution: database directory uses an incompatible on-disk format")
 
-// checkFormat verifies dir's format version, stamping a new directory.
-func checkFormat(dir string) error {
+// CheckFormat verifies dir's on-disk format version, stamping a new
+// directory. Run it before anything else touches the files (recovery).
+func CheckFormat(dir string) error {
 	path := filepath.Join(dir, formatFile)
 	b, err := os.ReadFile(path)
 	switch {
@@ -212,12 +215,18 @@ func checkFormat(dir string) error {
 	return os.WriteFile(path, []byte(strconv.Itoa(formatVersion)+"\n"), 0o644)
 }
 
-// OpenCatalog opens (or creates) the catalog in dir and every table in it.
+// OpenCatalog opens (or creates) the catalog in dir and every table in it,
+// without write-ahead logging.
 func OpenCatalog(dir string, poolSize int) (*Catalog, error) {
-	if err := checkFormat(dir); err != nil {
+	return OpenCatalogLogged(dir, poolSize, nil)
+}
+
+// OpenCatalogLogged is OpenCatalog with every heap logging to l.
+func OpenCatalogLogged(dir string, poolSize int, l storage.Logger) (*Catalog, error) {
+	if err := CheckFormat(dir); err != nil {
 		return nil, err
 	}
-	c := &Catalog{dir: dir, poolSize: poolSize, tables: map[string]*TableInfo{}}
+	c := &Catalog{dir: dir, poolSize: poolSize, log: l, tables: map[string]*TableInfo{}}
 	meta, err := c.openHeap("catalog.db", "catalog", metaSchema)
 	if err != nil {
 		return nil, err
@@ -253,7 +262,7 @@ func (c *Catalog) openHeap(file, name string, s *Schema) (*TableInfo, error) {
 		return nil, err
 	}
 	bp := storage.NewBufferPool(dm, c.poolSize)
-	heap, err := storage.OpenTableHeap(bp)
+	heap, err := storage.OpenTableHeapLogged(bp, c.log, file)
 	if err != nil {
 		dm.Close()
 		return nil, err
@@ -385,6 +394,9 @@ func (c *Catalog) Close() error {
 	}
 	for _, ti := range all {
 		if err := ti.bp.FlushAll(); err != nil && first == nil {
+			first = err
+		}
+		if err := ti.dm.Sync(); err != nil && first == nil {
 			first = err
 		}
 		if err := ti.dm.Close(); err != nil && first == nil {

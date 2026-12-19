@@ -323,6 +323,15 @@ func (m *Manager) committedBy(id TxnID, csn CSN) bool {
 	return ok && st.state == Committed && st.csn <= csn
 }
 
+// Committed reports whether transaction id committed (Frozen counts as
+// committed). Recovery uses it to tell winners from losers.
+func (m *Manager) Committed(id TxnID) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.status[id]
+	return id == Frozen || (ok && st.state == Committed)
+}
+
 // Visible reports whether a version with the given xmin/xmax is visible in
 // snapshot s: created by s's own transaction or by one committed in s, and
 // not deleted by either.
@@ -469,12 +478,21 @@ func (m *Manager) Commit(t *Txn) (CSN, error) {
 		m.abortLocked(t)
 		return 0, fmt.Errorf("transaction: writing commit record: %w", err)
 	}
+	// The record is in the file, so from here on t is committed in memory.
+	// It must also be on stable storage before the commit is acknowledged;
+	// if the sync fails, the outcome after a crash is unknown (the record
+	// may or may not survive), so the error says so and the log is poisoned.
+	syncErr := m.log.Sync()
 	m.lastCSN = csn
 	t.state, t.csn = Committed, csn
 	m.status[t.id] = status{Committed, csn}
 	delete(m.active, t)
 	m.recent = append(m.recent, t)
 	m.prune()
+	if syncErr != nil {
+		m.broken = fmt.Errorf("%w: sync: %v", ErrLogUnavailable, syncErr)
+		return csn, fmt.Errorf("transaction: commit of %d may not be durable: %w", t.id, m.broken)
+	}
 	return csn, nil
 }
 
