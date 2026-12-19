@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/MinseongKim-dev/ms_db/execution"
 	"github.com/MinseongKim-dev/ms_db/recovery"
@@ -18,7 +19,8 @@ import (
 // DB is an execution.DB with write-ahead logging and crash recovery.
 type DB struct {
 	*execution.DB
-	wal *recovery.WAL
+	wal  *recovery.WAL
+	lock *os.File // flock on dir/LOCK: one process per directory
 
 	// Recovery reports what the recovery run at Open did.
 	Recovery *recovery.Report
@@ -30,17 +32,25 @@ func Open(dir string, opts *execution.Options) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := execution.CheckFormat(dir); err != nil {
+	lock, err := lockDir(dir)
+	if err != nil {
 		return nil, err
+	}
+	fail := func(err error) (*DB, error) {
+		lock.Close()
+		return nil, err
+	}
+	if err := execution.CheckFormat(dir); err != nil {
+		return fail(err)
 	}
 	wal, err := recovery.OpenWAL(filepath.Join(dir, "WAL"))
 	if err != nil {
-		return nil, err
+		return fail(err)
 	}
 	status, err := transaction.Open(filepath.Join(dir, "TXNLOG"))
 	if err != nil {
 		wal.Close()
-		return nil, err
+		return fail(err)
 	}
 	rep, err := recovery.Recover(dir, wal, func(txn uint64) bool {
 		return status.Committed(transaction.TxnID(txn))
@@ -48,7 +58,7 @@ func Open(dir string, opts *execution.Options) (*DB, error) {
 	status.Close()
 	if err != nil {
 		wal.Close()
-		return nil, fmt.Errorf("engine: recovery failed: %w", err)
+		return fail(fmt.Errorf("engine: recovery failed: %w", err))
 	}
 
 	o := execution.Options{}
@@ -59,20 +69,40 @@ func Open(dir string, opts *execution.Options) (*DB, error) {
 	db, err := execution.Open(dir, &o)
 	if err != nil {
 		wal.Close()
-		return nil, err
+		return fail(err)
 	}
-	return &DB{DB: db, wal: wal, Recovery: rep}, nil
+	return &DB{DB: db, wal: wal, lock: lock, Recovery: rep}, nil
 }
 
-// Close flushes every table and empties the log (every change it holds is
-// now in the data files). Transactions still open are lost, as in a crash.
+// lockDir takes an exclusive, non-blocking flock on dir/LOCK. Two
+// processes recovering and appending to one log would corrupt it.
+func lockDir(dir string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, "LOCK"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("engine: %s is in use by another process: %w", dir, err)
+	}
+	return f, nil
+}
+
+// Close flushes every table and, if no transaction is still open, empties
+// the log (every change it holds is now in the data files). Transactions
+// still open are lost as in a crash; their records stay in the log so the
+// next Open undoes them.
 func (d *DB) Close() error {
+	active := d.ActiveTxns()
 	err := d.DB.Close()
-	if err == nil {
+	if err == nil && active == 0 {
 		err = d.wal.Checkpoint()
 	}
 	if cerr := d.wal.Close(); err == nil {
 		err = cerr
+	}
+	if d.lock != nil {
+		d.lock.Close() // releases the flock
 	}
 	return err
 }

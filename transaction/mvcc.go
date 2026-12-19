@@ -99,7 +99,12 @@ type Txn struct {
 	in    map[*Txn]bool   // T -rw-> this (T read what this wrote)
 	out   map[*Txn]bool   // this -rw-> T (this read what T wrote)
 	reads map[string]bool // tables read (table-level SIREAD)
-	wrote map[string]bool // tables written
+	// outToCommitted remembers an out-edge (this -rw-> T) to a committed T
+	// that was pruned. The edge itself is gone, but this transaction is
+	// still a potential pivot: dropping the fact lets the read-only anomaly
+	// (Fekete et al.) through. PostgreSQL keeps the same flag.
+	outToCommitted bool
+	wrote          map[string]bool // tables written
 }
 
 func (t *Txn) ID() TxnID          { return t.id }
@@ -251,7 +256,10 @@ func (m *Manager) Close() error {
 	if m.log == nil {
 		return nil
 	}
-	err := m.log.Close()
+	err := m.log.Sync()
+	if cerr := m.log.Close(); err == nil {
+		err = cerr
+	}
 	m.log = nil
 	return err
 }
@@ -274,6 +282,13 @@ func (m *Manager) Begin() (*Txn, error) {
 		next := m.nextID + reserveBlock
 		if err := m.appendRecord(fmt.Sprintf("r %d\n", next)); err != nil {
 			return nil, err
+		}
+		// The reservation must be durable before any ID from the block can
+		// reach a row: after a power loss a reused ID would make an aborted
+		// version look like the new transaction's own write.
+		if err := m.log.Sync(); err != nil {
+			m.broken = fmt.Errorf("%w: sync: %v", ErrLogUnavailable, err)
+			return nil, m.broken
 		}
 		m.reserved = next
 	}
@@ -442,12 +457,16 @@ func addTo(idx map[string]map[*Txn]bool, table string, t *Txn) {
 func (m *Manager) addEdge(from, to, caller *Txn) error {
 	from.out[to] = true
 	to.in[from] = true
-	if live(from.in) || live(to.out) {
+	if live(from.in) || hasOut(to) {
 		m.abortLocked(caller)
 		return fmt.Errorf("%w: read/write dependency cycle", ErrSerialization)
 	}
 	return nil
 }
+
+// hasOut reports whether t has a live out-edge, including one to a
+// committed transaction that has since been pruned.
+func hasOut(t *Txn) bool { return t.outToCommitted || live(t.out) }
 
 // live reports whether any transaction in set has not aborted.
 func live(set map[*Txn]bool) bool {
@@ -469,7 +488,7 @@ func (m *Manager) Commit(t *Txn) (CSN, error) {
 	if t.state != Active {
 		return 0, ErrNotActive
 	}
-	if live(t.in) && live(t.out) {
+	if live(t.in) && hasOut(t) {
 		m.abortLocked(t)
 		return 0, fmt.Errorf("%w: read/write dependency cycle at commit", ErrSerialization)
 	}
@@ -537,6 +556,8 @@ func (m *Manager) prune() {
 }
 
 // forget removes t from the SSI indexes and from its partners' edge sets.
+// For a committed t, each partner with an edge into t keeps the fact that
+// it has an out-edge to a committed transaction.
 func (m *Manager) forget(t *Txn) {
 	for tb := range t.reads {
 		delete(m.readers[tb], t)
@@ -546,6 +567,9 @@ func (m *Manager) forget(t *Txn) {
 	}
 	for o := range t.in {
 		delete(o.out, t)
+		if t.state == Committed {
+			o.outToCommitted = true
+		}
 	}
 	for o := range t.out {
 		delete(o.in, t)

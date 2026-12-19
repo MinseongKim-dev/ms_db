@@ -2,6 +2,7 @@ package execution
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/MinseongKim-dev/ms_db/execution/sql"
@@ -76,6 +77,11 @@ func Open(dir string, opts *Options) (*DB, error) {
 	var logger storage.Logger
 	if o.WAL != nil {
 		logger = o.WAL
+	} else if fi, err := os.Stat(filepath.Join(dir, "WAL")); err == nil && fi.Size() > walHeaderSize {
+		// Opening without the log would write pages the log does not
+		// know about, so a later recovery would replay it over diverged
+		// pages. Only engine.Open (which recovers first) may open this.
+		return nil, fmt.Errorf("execution: %s has a write-ahead log to recover; open it with engine.Open", dir)
 	}
 	cat, err := OpenCatalogLogged(dir, o.PoolSize, logger)
 	if err != nil {
@@ -122,6 +128,12 @@ func (db *DB) Query(query string) (*Result, error) {
 	}
 	return db.runSelect(rc, sel)
 }
+
+// walHeaderSize is the size of an empty write-ahead log (recovery's header).
+const walHeaderSize = 16
+
+// ActiveTxns counts transactions that have neither committed nor aborted.
+func (db *DB) ActiveTxns() int { return db.txm.NumActive() }
 
 // LastCSN is the commit sequence number of the latest commit.
 func (db *DB) LastCSN() transaction.CSN { return db.txm.LastCSN() }

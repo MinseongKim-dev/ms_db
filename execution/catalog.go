@@ -212,7 +212,26 @@ func CheckFormat(dir string) error {
 	if fi, err := os.Stat(filepath.Join(dir, "catalog.db")); err == nil && fi.Size() > 0 {
 		return fmt.Errorf("%w: catalog has no %s file, so it predates format %d", ErrIncompatibleFormat, formatFile, formatVersion)
 	}
-	return os.WriteFile(path, []byte(strconv.Itoa(formatVersion)+"\n"), 0o644)
+	if err := os.WriteFile(path, []byte(strconv.Itoa(formatVersion)+"\n"), 0o644); err != nil {
+		return err
+	}
+	return syncPathAndDir(path)
+}
+
+// syncPathAndDir fsyncs a file and its directory entry.
+func syncPathAndDir(path string) error {
+	for _, p := range []string{path, filepath.Dir(path)} {
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		err = f.Sync()
+		f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // OpenCatalog opens (or creates) the catalog in dir and every table in it,
@@ -393,6 +412,9 @@ func (c *Catalog) Close() error {
 		all = append(all, c.meta)
 	}
 	for _, ti := range all {
+		// Hold the table latch so no statement still running changes a
+		// page while it is flushed (the pool forbids concurrent use here).
+		ti.latch.Lock()
 		if err := ti.bp.FlushAll(); err != nil && first == nil {
 			first = err
 		}
@@ -402,6 +424,7 @@ func (c *Catalog) Close() error {
 		if err := ti.dm.Close(); err != nil && first == nil {
 			first = err
 		}
+		ti.latch.Unlock()
 	}
 	c.tables, c.meta = map[string]*TableInfo{}, nil
 	return first

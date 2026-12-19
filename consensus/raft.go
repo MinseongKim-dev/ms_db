@@ -141,8 +141,12 @@ type persistent struct {
 	Log      []Entry
 }
 
-// persist saves term, vote and log. Caller holds mu.
+// persist saves term, vote and log. Caller holds mu. A killed node saves
+// nothing: its successor may already be using the same storage.
 func (rf *Raft) persist() {
+	if rf.dead.Load() {
+		return
+	}
 	var b bytes.Buffer
 	if err := gob.NewEncoder(&b).Encode(persistent{rf.term, rf.votedFor, rf.log}); err != nil {
 		panic(err) // encoding plain structs cannot fail
@@ -251,6 +255,9 @@ func (rf *Raft) startElection() {
 			}
 			rf.mu.Lock()
 			defer rf.mu.Unlock()
+			if rf.dead.Load() {
+				return
+			}
 			if reply.Term > rf.term {
 				rf.becomeFollower(reply.Term)
 				rf.persist()
@@ -387,6 +394,9 @@ func (rf *Raft) replicateTo(p, term int) {
 
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
+	if rf.dead.Load() {
+		return
+	}
 	if reply.Term > rf.term {
 		rf.becomeFollower(reply.Term)
 		rf.persist()

@@ -169,11 +169,13 @@ func TestCrashRecoveryMatchesModel(t *testing.T) {
 			// Crash: drop db and every open tx on the floor, and tear one
 			// page of the table file as if the crash hit mid-write.
 			tearPage(t, filepath.Join(dir, "kv.tbl"), r)
+			crash(db)
 			db = mustOpen(t, dir)
 			if got := dump(t, db); got != want {
 				t.Fatalf("after crash recovery:\n got  %s\n want %s\n report %+v", got, want, db.Recovery)
 			}
 			// Crash again immediately after recovery.
+			crash(db)
 			db = mustOpen(t, dir)
 			if got := dump(t, db); got != want {
 				t.Fatalf("after second crash:\n got  %s\n want %s", got, want)
@@ -212,6 +214,7 @@ func TestCommittedWorkSurvivesWithoutPageFlush(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	crash(db)
 	db, err = Open(dir, nil) // crash: buffer pool never flushed
 	if err != nil {
 		t.Fatal(err)
@@ -263,6 +266,7 @@ func TestCrashRightAfterCreate(t *testing.T) {
 	if _, err := db.Exec("CREATE TABLE kv (k INT, v INT)"); err != nil {
 		t.Fatal(err)
 	}
+	crash(db)
 	db = mustOpen(t, dir) // crash
 	defer db.Close()
 	if got := dump(t, db); got != "" {
@@ -303,5 +307,38 @@ func TestUninitializedHeapFileIsReinitialized(t *testing.T) {
 func TestPoolTooSmallIsRejected(t *testing.T) {
 	if _, err := Open(t.TempDir(), &execution.Options{PoolSize: 2}); err == nil {
 		t.Fatal("pool of 2 frames accepted; appending a heap page pins 3")
+	}
+}
+
+// crash simulates the process dying: nothing is flushed or closed, but the
+// OS releases the directory lock, as it would for a dead process.
+func crash(db *DB) {
+	if db != nil && db.lock != nil {
+		db.lock.Close()
+	}
+}
+
+// Two live opens of one directory must not both run recovery and append
+// to the same log.
+func TestDirectoryLock(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpen(t, dir)
+	defer db.Close()
+	if _, err := Open(dir, nil); err == nil {
+		t.Fatal("second Open of a directory in use succeeded")
+	}
+}
+
+// A directory whose log still needs recovery must not be opened without
+// it: pages written outside the log would make later redo replay over
+// diverged pages.
+func TestPlainOpenRefusesUnrecoveredDir(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpen(t, dir)
+	db.Exec("CREATE TABLE kv (k INT, v INT)")
+	db.Exec("INSERT INTO kv VALUES (1, 1)")
+	crash(db)
+	if _, err := execution.Open(dir, nil); err == nil {
+		t.Fatal("execution.Open accepted a directory with an unrecovered log")
 	}
 }

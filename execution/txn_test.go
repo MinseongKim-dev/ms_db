@@ -419,3 +419,24 @@ func TestAbortedVersionsInvisibleAfterReopen(t *testing.T) {
 		t.Fatalf("new txn after reopen:\n%s", got)
 	}
 }
+
+// The retry signal survives the error chain: committing a transaction that
+// a serialization failure already aborted still reports ErrSerialization,
+// so a client knows the work can be retried.
+func TestAbortedCommitKeepsRetrySignal(t *testing.T) {
+	db := openDB(t, t.TempDir(), JoinAuto)
+	defer db.Close()
+	exec(t, db, "CREATE TABLE t (k INT, v INT)")
+	exec(t, db, "INSERT INTO t VALUES (1, 0)")
+	t1, t2 := db.Begin(), db.Begin()
+	if _, err := t1.Exec("UPDATE t SET v = 1 WHERE k = 1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := t2.Exec("UPDATE t SET v = 2 WHERE k = 1"); !errors.Is(err, transaction.ErrSerialization) {
+		t.Fatalf("second updater: %v, want ErrSerialization", err)
+	}
+	if err := t2.Commit(); !errors.Is(err, transaction.ErrSerialization) || !errors.Is(err, ErrTxnAborted) {
+		t.Fatalf("commit after failure: %v, want both ErrTxnAborted and ErrSerialization", err)
+	}
+	t1.Commit()
+}

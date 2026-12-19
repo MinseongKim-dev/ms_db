@@ -374,3 +374,33 @@ func TestClosedManagerRefuses(t *testing.T) {
 		t.Fatal("Begin after Close succeeded")
 	}
 }
+
+// Fekete's read-only anomaly. T1 reads chk and sav; T2 updates sav and
+// commits; T0 starts (it sees T2's deposit); T1 updates chk and commits;
+// T0 reads chk without T1's update. T0 < T1 < T2 < T0 is a cycle, so one
+// of them must not commit. When T1 commits, T2 is pruned (every active
+// snapshot includes it), and pruning must not forget that T1 has a
+// rw-dependency out to a committed transaction.
+func TestSSIReadOnlyAnomalySurvivesPruning(t *testing.T) {
+	m, _ := openMgr(t)
+	t1 := begin(t, m)
+	m.RecordRead(t1, "chk")
+	m.RecordRead(t1, "sav")
+	t2 := begin(t, m)
+	if err := m.RecordWrite(t2, "sav"); err != nil { // T1 -rw-> T2
+		t.Fatal(err)
+	}
+	mustCommit(t, m, t2)
+	t0 := begin(t, m) // snapshot includes T2
+	if err := m.RecordWrite(t1, "chk"); err != nil {
+		t.Fatal(err)
+	}
+	mustCommit(t, m, t1)           // prunes T2
+	err := m.RecordRead(t0, "chk") // T0 -rw-> T1, and T1 -rw-> T2 (committed)
+	if err == nil {
+		_, err = m.Commit(t0)
+	}
+	if !errors.Is(err, ErrSerialization) {
+		t.Fatalf("read-only anomaly committed (err=%v): T0 < T1 < T2 < T0", err)
+	}
+}

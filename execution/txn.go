@@ -70,7 +70,7 @@ func (tx *Tx) Exec(query string) (*Result, error) {
 	case tx.done:
 		return nil, fmt.Errorf("execution: transaction already finished")
 	case tx.failed != nil:
-		return nil, fmt.Errorf("%w: %v", ErrTxnAborted, tx.failed)
+		return nil, fmt.Errorf("%w: %w", ErrTxnAborted, tx.failed)
 	}
 	res, err := tx.exec(query)
 	if err != nil {
@@ -130,7 +130,7 @@ func (tx *Tx) Commit() error {
 	}
 	tx.done = true
 	if tx.failed != nil {
-		return fmt.Errorf("%w: %v", ErrTxnAborted, tx.failed)
+		return fmt.Errorf("%w: %w", ErrTxnAborted, tx.failed)
 	}
 	// Write-ahead: every heap change of this transaction must be durable
 	// before the commit record (the commit point) is written, or a crash
