@@ -1,0 +1,542 @@
+// Package transaction implements multi-version concurrency control with
+// serializable snapshot isolation (SSI).
+//
+// Phase 3b. It replaced the Phase 3a strict-2PL lock manager wholesale; the
+// two are never kept side by side.
+//
+// The model:
+//
+//   - Every row version carries xmin (the transaction that created it) and
+//     xmax (the one that deleted or superseded it, 0 if none). Versions are
+//     append-only: an UPDATE stamps xmax on the old version and inserts a
+//     new one, so old versions stay readable for AS OF queries.
+//   - A transaction reads a snapshot: everything committed at or before its
+//     start CSN (commit sequence number), plus its own writes. Readers never
+//     wait and never block writers.
+//   - Abort needs no undo. An aborted transaction's versions are invisible
+//     and its xmax stamps are ignored, purely through the status table.
+//   - Write-write conflicts are first-updater-wins: stamping xmax on a
+//     version whose xmax belongs to a concurrent, non-aborted transaction
+//     fails with ErrSerialization at once, without waiting.
+//   - Snapshot isolation alone allows write skew, so SSI tracks
+//     read-write antidependencies (T1 -rw-> T2: T1 read data that the
+//     concurrent T2 writes) and aborts any transaction that would complete
+//     a "dangerous structure" T0 -rw-> T1 -rw-> T2, the pattern present in
+//     every non-serializable SI execution (Cahill et al., SIGMOD 2008).
+//     Reads are tracked per table, which also covers phantoms, at the cost
+//     of false positives between transactions touching different rows of
+//     the same table.
+package transaction
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+var (
+	// ErrSerialization means the transaction was aborted to preserve
+	// serializability (a write-write conflict or an SSI dangerous
+	// structure). Retrying the work in a new transaction is safe.
+	ErrSerialization = errors.New("transaction: could not serialize access; retry the transaction")
+	// ErrNotActive is returned for a transaction that already committed or
+	// aborted.
+	ErrNotActive = errors.New("transaction: not active")
+	// ErrLogUnavailable means the status log is closed or a write to it
+	// failed: nothing can begin or commit, since its outcome could not be
+	// made to survive a restart.
+	ErrLogUnavailable = errors.New("transaction: status log unavailable")
+)
+
+// TxnID identifies a transaction. IDs are never reused, even across
+// restarts, because a row's xmin/xmax refer to them forever.
+type TxnID uint64
+
+// Frozen is the creator of rows that are always visible (bootstrap data
+// written outside any transaction).
+const Frozen TxnID = 0
+
+// noTxn is the "self" of a snapshot that belongs to no transaction.
+const noTxn TxnID = math.MaxUint64
+
+// CSN is a commit sequence number: the order in which transactions
+// committed. Snapshots are expressed as CSNs.
+type CSN uint64
+
+// State is a transaction's lifecycle state.
+type State uint8
+
+const (
+	Active State = iota
+	Committed
+	Aborted
+)
+
+func (s State) String() string { return [...]string{"Active", "Committed", "Aborted"}[s] }
+
+// Snapshot decides which row versions a reader sees.
+type Snapshot struct {
+	csn  CSN   // sees transactions committed with CSN <= csn
+	self TxnID // and its own writes
+}
+
+// CSN returns the commit sequence number the snapshot is taken at.
+func (s Snapshot) CSN() CSN { return s.csn }
+
+// Txn is one transaction. Use it from one goroutine.
+type Txn struct {
+	id   TxnID
+	snap Snapshot
+	m    *Manager
+
+	// Guarded by m.mu.
+	state State
+	csn   CSN             // commit CSN once committed
+	in    map[*Txn]bool   // T -rw-> this (T read what this wrote)
+	out   map[*Txn]bool   // this -rw-> T (this read what T wrote)
+	reads map[string]bool // tables read (table-level SIREAD)
+	wrote map[string]bool // tables written
+}
+
+func (t *Txn) ID() TxnID          { return t.id }
+func (t *Txn) Snapshot() Snapshot { return t.snap }
+
+func (t *Txn) State() State {
+	t.m.mu.Lock()
+	defer t.m.mu.Unlock()
+	return t.state
+}
+
+type status struct {
+	state State
+	csn   CSN
+}
+
+// Manager tracks transaction status, snapshots and SSI dependencies. The
+// status table is persisted in an append-only log so that row versions keep
+// their meaning across restarts.
+//
+// Log records, one per line: "c <txn> <csn>" when a transaction commits and
+// "r <id>" reserving transaction IDs below id. Anything not logged as
+// committed is aborted after a restart. Each record is one Write; a failed
+// or short write is truncated away and poisons the manager (broken), so no
+// partial record can later be read as a commit. A torn last line left by a
+// crash is ignored and cut off on Open. The log is not fsynced: durability
+// comes with the WAL in Phase 4.
+type Manager struct {
+	mu       sync.Mutex
+	nextID   TxnID
+	reserved TxnID // IDs below this are reserved in the log
+	lastCSN  CSN
+	status   map[TxnID]status
+	active   map[*Txn]bool
+	// committed transactions still needed for SSI: some active transaction
+	// overlaps them.
+	recent  []*Txn
+	readers map[string]map[*Txn]bool // table -> txns that read it
+	writers map[string]map[*Txn]bool // table -> txns that wrote it
+
+	log     *os.File // nil once closed
+	logSize int64    // bytes of complete records
+	broken  error    // set when a log write failed; refuses Begin/Commit
+}
+
+const reserveBlock = 1024
+
+// Open loads (or creates) the status log at path.
+func Open(path string) (*Manager, error) {
+	m := &Manager{
+		nextID:  1,
+		status:  map[TxnID]status{},
+		active:  map[*Txn]bool{},
+		readers: map[string]map[*Txn]bool{},
+		writers: map[string]map[*Txn]bool{},
+	}
+	if err := m.load(path); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	// Cut off a torn last record so the next append starts on a new line.
+	if err := f.Truncate(m.logSize); err != nil {
+		f.Close()
+		return nil, err
+	}
+	m.log = f
+	m.nextID = m.reserved
+	if m.nextID == 0 {
+		m.nextID = 1
+	}
+	return m, nil
+}
+
+func (m *Manager) load(path string) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// Only bytes up to the last newline are complete records; anything
+	// after it is a record torn by a crash and was never acknowledged.
+	end := strings.LastIndexByte(string(data), '\n') + 1
+	m.logSize = int64(end)
+	for i, text := range strings.Split(string(data[:end]), "\n") {
+		fields := strings.Fields(text)
+		if len(fields) == 0 {
+			continue
+		}
+		bad := fmt.Errorf("transaction: corrupt status log %s line %d: %q", path, i+1, text)
+		nums := make([]uint64, len(fields)-1)
+		for j, f := range fields[1:] {
+			if nums[j], err = strconv.ParseUint(f, 10, 64); err != nil {
+				return bad
+			}
+		}
+		switch {
+		case len(fields) == 3 && fields[0] == "c":
+			id, csn := TxnID(nums[0]), CSN(nums[1])
+			m.status[id] = status{Committed, csn}
+			if csn > m.lastCSN {
+				m.lastCSN = csn
+			}
+			if id >= m.reserved {
+				m.reserved = id + 1
+			}
+		case len(fields) == 2 && fields[0] == "r":
+			if TxnID(nums[0]) > m.reserved {
+				m.reserved = TxnID(nums[0])
+			}
+		default:
+			return bad
+		}
+	}
+	return nil
+}
+
+// appendRecord writes one log record. On failure it truncates the log back
+// to the last complete record and marks the manager broken, so a partial
+// record can never be read back. Caller holds m.mu.
+func (m *Manager) appendRecord(rec string) error {
+	if m.broken != nil {
+		return m.broken
+	}
+	if m.log == nil {
+		return fmt.Errorf("%w: closed", ErrLogUnavailable)
+	}
+	n, err := m.log.Write([]byte(rec))
+	if err == nil && n != len(rec) {
+		err = fmt.Errorf("short write (%d of %d bytes)", n, len(rec))
+	}
+	if err != nil {
+		m.log.Truncate(m.logSize) // best effort; broken stays set regardless
+		m.broken = fmt.Errorf("%w: %v", ErrLogUnavailable, err)
+		return m.broken
+	}
+	m.logSize += int64(n)
+	return nil
+}
+
+// Close closes the status log.
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.log == nil {
+		return nil
+	}
+	err := m.log.Close()
+	m.log = nil
+	return err
+}
+
+// Begin starts a transaction whose snapshot is everything committed so far.
+// It fails if the status log is closed or broken.
+func (m *Manager) Begin() (*Txn, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.broken != nil {
+		return nil, m.broken
+	}
+	if m.log == nil {
+		return nil, fmt.Errorf("%w: closed", ErrLogUnavailable)
+	}
+	if m.nextID >= m.reserved {
+		// Reserve a block of IDs before handing any out, so that after a
+		// restart no ID that may appear in a row is issued again. If the
+		// reservation cannot be logged, no ID from the block is used.
+		next := m.nextID + reserveBlock
+		if err := m.appendRecord(fmt.Sprintf("r %d\n", next)); err != nil {
+			return nil, err
+		}
+		m.reserved = next
+	}
+	t := &Txn{
+		id: m.nextID, m: m,
+		in: map[*Txn]bool{}, out: map[*Txn]bool{},
+		reads: map[string]bool{}, wrote: map[string]bool{},
+	}
+	t.snap = Snapshot{csn: m.lastCSN, self: t.id}
+	m.nextID++
+	m.status[t.id] = status{state: Active}
+	m.active[t] = true
+	return t, nil
+}
+
+// LastCSN is the CSN of the most recent commit.
+func (m *Manager) LastCSN() CSN {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastCSN
+}
+
+// Latest is a read-only snapshot of everything committed so far.
+func (m *Manager) Latest() Snapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return Snapshot{csn: m.lastCSN, self: noTxn}
+}
+
+// SnapshotAt is a read-only snapshot as of commit csn (for AS OF queries).
+func (m *Manager) SnapshotAt(csn CSN) (Snapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if csn > m.lastCSN {
+		return Snapshot{}, fmt.Errorf("transaction: AS OF %d is in the future (last commit is %d)", csn, m.lastCSN)
+	}
+	return Snapshot{csn: csn, self: noTxn}, nil
+}
+
+// committedBy reports whether id's effects are in a snapshot at csn.
+// Caller holds m.mu.
+func (m *Manager) committedBy(id TxnID, csn CSN) bool {
+	if id == Frozen {
+		return true
+	}
+	st, ok := m.status[id]
+	return ok && st.state == Committed && st.csn <= csn
+}
+
+// Visible reports whether a version with the given xmin/xmax is visible in
+// snapshot s: created by s's own transaction or by one committed in s, and
+// not deleted by either.
+func (m *Manager) Visible(s Snapshot, xmin, xmax TxnID) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if xmin != s.self && !m.committedBy(xmin, s.csn) {
+		return false
+	}
+	if xmax == Frozen { // 0: never deleted
+		return true
+	}
+	return xmax != s.self && !m.committedBy(xmax, s.csn)
+}
+
+// Claim checks that t may stamp its ID as xmax on a version visible to it
+// whose xmax is currently cur. It fails with ErrSerialization if a
+// concurrent transaction already deleted or updated the version and has
+// not aborted (first-updater-wins). The caller must hold the latch that
+// protects the version between Claim and writing xmax.
+func (m *Manager) Claim(t *Txn, cur TxnID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t.state != Active {
+		return ErrNotActive
+	}
+	if cur == Frozen || cur == t.id {
+		return nil
+	}
+	if st, ok := m.status[cur]; ok && st.state == Aborted {
+		return nil
+	} else if !ok {
+		return nil // unknown: never committed before a restart, so aborted
+	}
+	return fmt.Errorf("%w: row updated concurrently by transaction %d", ErrSerialization, cur)
+}
+
+// concurrent reports whether other's writes are not in t's snapshot: other
+// is still active or committed after t started. Aborted transactions are
+// never concurrent. Caller holds m.mu.
+func concurrent(t, other *Txn) bool {
+	switch other.state {
+	case Active:
+		return true
+	case Committed:
+		return other.csn > t.snap.csn
+	}
+	return false
+}
+
+// RecordRead notes that t read table and adds an edge t -rw-> W for every
+// concurrent writer W of table (t cannot see W's writes).
+func (m *Manager) RecordRead(t *Txn, table string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t.state != Active {
+		return ErrNotActive
+	}
+	if !t.reads[table] {
+		t.reads[table] = true
+		addTo(m.readers, table, t)
+	}
+	for w := range m.writers[table] {
+		if w != t && concurrent(t, w) {
+			if err := m.addEdge(t, w, t); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// RecordWrite notes that t wrote table and adds an edge R -rw-> t for every
+// concurrent reader R of table (R's snapshot does not include t's write).
+func (m *Manager) RecordWrite(t *Txn, table string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t.state != Active {
+		return ErrNotActive
+	}
+	if !t.wrote[table] {
+		t.wrote[table] = true
+		addTo(m.writers, table, t)
+	}
+	for r := range m.readers[table] {
+		// r read something t now overwrites; it matters only if t's write
+		// is outside r's snapshot, i.e. r is active or committed after t
+		// started.
+		if r != t && r.state != Aborted && (r.state == Active || r.csn > t.snap.csn) {
+			if err := m.addEdge(r, t, t); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func addTo(idx map[string]map[*Txn]bool, table string, t *Txn) {
+	if idx[table] == nil {
+		idx[table] = map[*Txn]bool{}
+	}
+	idx[table][t] = true
+}
+
+// addEdge records from -rw-> to on behalf of caller. If the edge completes
+// a dangerous structure (a pivot with a live incoming and a live outgoing
+// edge), the caller is aborted. Caller holds m.mu.
+func (m *Manager) addEdge(from, to, caller *Txn) error {
+	from.out[to] = true
+	to.in[from] = true
+	if live(from.in) || live(to.out) {
+		m.abortLocked(caller)
+		return fmt.Errorf("%w: read/write dependency cycle", ErrSerialization)
+	}
+	return nil
+}
+
+// live reports whether any transaction in set has not aborted.
+func live(set map[*Txn]bool) bool {
+	for t := range set {
+		if t.state != Aborted {
+			return true
+		}
+	}
+	return false
+}
+
+// Commit commits t and returns its CSN. If t is a pivot (it has both a live
+// incoming and a live outgoing rw edge), it is aborted instead and the
+// error wraps ErrSerialization. The commit point is the log record: if
+// writing it fails, t is aborted.
+func (m *Manager) Commit(t *Txn) (CSN, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t.state != Active {
+		return 0, ErrNotActive
+	}
+	if live(t.in) && live(t.out) {
+		m.abortLocked(t)
+		return 0, fmt.Errorf("%w: read/write dependency cycle at commit", ErrSerialization)
+	}
+	csn := m.lastCSN + 1
+	if err := m.appendRecord(fmt.Sprintf("c %d %d\n", t.id, csn)); err != nil {
+		m.abortLocked(t)
+		return 0, fmt.Errorf("transaction: writing commit record: %w", err)
+	}
+	m.lastCSN = csn
+	t.state, t.csn = Committed, csn
+	m.status[t.id] = status{Committed, csn}
+	delete(m.active, t)
+	m.recent = append(m.recent, t)
+	m.prune()
+	return csn, nil
+}
+
+// Abort aborts t. Its versions become invisible and its xmax stamps are
+// ignored; nothing needs undoing.
+func (m *Manager) Abort(t *Txn) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t.state != Active {
+		return ErrNotActive
+	}
+	m.abortLocked(t)
+	return nil
+}
+
+func (m *Manager) abortLocked(t *Txn) {
+	t.state = Aborted
+	m.status[t.id] = status{state: Aborted}
+	delete(m.active, t)
+	m.forget(t)
+	m.prune()
+}
+
+// prune forgets committed transactions that no active transaction overlaps:
+// once every active snapshot includes T, no new rw edge can involve T.
+func (m *Manager) prune() {
+	oldest := CSN(math.MaxUint64)
+	for a := range m.active {
+		if a.snap.csn < oldest {
+			oldest = a.snap.csn
+		}
+	}
+	kept := m.recent[:0]
+	for _, t := range m.recent {
+		if t.csn > oldest {
+			kept = append(kept, t)
+		} else {
+			m.forget(t)
+		}
+	}
+	m.recent = kept
+}
+
+// forget removes t from the SSI indexes and from its partners' edge sets.
+func (m *Manager) forget(t *Txn) {
+	for tb := range t.reads {
+		delete(m.readers[tb], t)
+	}
+	for tb := range t.wrote {
+		delete(m.writers[tb], t)
+	}
+	for o := range t.in {
+		delete(o.out, t)
+	}
+	for o := range t.out {
+		delete(o.in, t)
+	}
+}
+
+// NumActive counts transactions that have neither committed nor aborted.
+func (m *Manager) NumActive() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.active)
+}

@@ -162,3 +162,29 @@ func TestUnreservedKeywordsAsNames(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAsOf(t *testing.T) {
+	sel := mustParse(t, "SELECT a FROM t x WHERE a > 1 ORDER BY a AS OF 42").(*Select)
+	if sel.AsOf == nil || *sel.AsOf != 42 || sel.From.Alias != "x" {
+		t.Fatalf("got %+v", sel)
+	}
+	// AS OF right after the table is not mistaken for an alias named "of".
+	sel = mustParse(t, "SELECT a FROM t AS OF 7").(*Select)
+	if sel.AsOf == nil || *sel.AsOf != 7 || sel.From.Alias != "t" {
+		t.Fatalf("got %+v", sel)
+	}
+	if mustParse(t, "SELECT a FROM t").(*Select).AsOf != nil {
+		t.Fatal("AsOf set without AS OF")
+	}
+	// "of" is an unreserved keyword, so it still works as an alias; only
+	// AS OF followed by a number is the snapshot clause.
+	al := mustParse(t, "SELECT of.a FROM t AS of WHERE of.a > 1").(*Select)
+	if al.From.Alias != "of" || al.AsOf != nil || al.Where == nil {
+		t.Fatalf("alias of: %+v", al)
+	}
+	for _, src := range []string{"SELECT a FROM t ORDER BY a AS OF", "SELECT a FROM t AS OF -1", "SELECT a FROM t AS OF 'x'"} {
+		if _, err := Parse(src); err == nil {
+			t.Errorf("Parse(%q) succeeded", src)
+		}
+	}
+}

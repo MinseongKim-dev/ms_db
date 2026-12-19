@@ -13,12 +13,12 @@ import (
 // Sort runs before Projection so ORDER BY may use columns that are not
 // selected.
 func (db *DB) planSelect(s *sql.Select) (Executor, []string, error) {
-	return db.planSelectTx(nil, s)
+	return db.planSelectRC(db.latestRC(), s)
 }
 
-// planSelectTx plans s to run under tx; its scans take table S locks.
-func (db *DB) planSelectTx(tx *Tx, s *sql.Select) (Executor, []string, error) {
-	plan, err := db.planFrom(tx, s)
+// planSelectRC plans s to read the snapshot in rc.
+func (db *DB) planSelectRC(rc *readCtx, s *sql.Select) (Executor, []string, error) {
+	plan, err := db.planFrom(rc, s)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -95,12 +95,12 @@ func itemName(it sql.SelectItem) string {
 }
 
 // planFrom plans the FROM table and the optional JOIN.
-func (db *DB) planFrom(tx *Tx, s *sql.Select) (Executor, error) {
+func (db *DB) planFrom(rc *readCtx, s *sql.Select) (Executor, error) {
 	lt, err := db.cat.Table(s.From.Name)
 	if err != nil {
 		return nil, err
 	}
-	left := newTxnSeqScan(tx, lt, s.From.Alias)
+	left := newTxnSeqScan(rc, lt, s.From.Alias)
 	if s.Join == nil {
 		return left, nil
 	}
@@ -111,17 +111,17 @@ func (db *DB) planFrom(tx *Tx, s *sql.Select) (Executor, error) {
 	if err != nil {
 		return nil, err
 	}
-	right := newTxnSeqScan(tx, rt, s.Join.Table.Alias)
+	right := newTxnSeqScan(rc, rt, s.Join.Table.Alias)
 
 	if db.opts.Join != JoinNestedLoop {
 		if lk, rk, ok := equiKeys(s.Join.On, left.Schema(), right.Schema()); ok {
 			// Build the hash table on the smaller input: memory is
 			// proportional to the build side, while the probe side streams.
-			ln, err := lt.count()
+			ln, err := lt.count(rc.visible)
 			if err != nil {
 				return nil, err
 			}
-			rn, err := rt.count()
+			rn, err := rt.count(rc.visible)
 			if err != nil {
 				return nil, err
 			}

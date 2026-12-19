@@ -56,7 +56,8 @@ type OrderItem struct {
 	Desc bool
 }
 
-// Select is SELECT items FROM t [JOIN u ON ...] [WHERE] [GROUP BY] [ORDER BY].
+// Select is SELECT items FROM t [JOIN u ON ...] [WHERE] [GROUP BY]
+// [ORDER BY] [AS OF csn].
 type Select struct {
 	Items   []SelectItem
 	From    TableRef
@@ -64,6 +65,7 @@ type Select struct {
 	Where   Expr
 	GroupBy []Expr
 	OrderBy []OrderItem
+	AsOf    *uint64 // AS OF <csn>: read the database as of that commit
 }
 
 // Assignment is one SET col = expr in UPDATE.

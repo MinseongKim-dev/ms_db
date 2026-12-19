@@ -1,6 +1,7 @@
 package execution
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -13,19 +14,20 @@ import (
 
 	"github.com/MinseongKim-dev/ms_db/execution/sql"
 	"github.com/MinseongKim-dev/ms_db/storage"
+	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
 // TableInfo is one table: its schema and the heap holding its rows.
 //
-// Each stored row is one flag byte followed by the encoded tuple. The flag
-// marks a row deleted by a transaction that has not finished yet: the row
-// stays in place (same RID, same length) so an abort can clear the flag
-// again, and commit removes it physically. Scans skip flagged rows; under
-// 2PL only the deleting transaction itself can reach them.
+// The heap holds row versions (MVCC). Each version is a header with xmin
+// (creating transaction) and xmax (deleting/superseding transaction, 0 if
+// none) followed by the encoded tuple. Versions are only ever appended or
+// have their xmax stamped in place; which ones a reader sees is decided by
+// its snapshot (transaction.Manager.Visible).
 //
-// latch protects the heap's pages and its first/last pointers for the length
-// of one heap call. It is a short-term physical latch, not a transaction
-// lock: transaction isolation comes from the lock manager.
+// latch protects the heap's pages and first/last pointers for the length of
+// one heap call, and makes "check xmax, then stamp it" atomic. It is a
+// short-term physical latch; isolation comes from MVCC/SSI.
 type TableInfo struct {
 	Name   string
 	Schema *Schema
@@ -36,39 +38,49 @@ type TableInfo struct {
 	bp    *storage.BufferPool
 }
 
-// Row layout. Every stored row is a header followed by the encoded tuple;
-// these helpers are the only code that knows the header's shape, so a
-// format change (MVCC version stamps in Phase 3b) is confined to them and
-// to formatVersion.
-const (
-	rowHeaderSize      = 1
-	rowLive       byte = 0
-	rowDeleted    byte = 1
-)
+// Row layout: xmin uint64 | xmax uint64 | encoded tuple (little-endian).
+// These helpers are the only code that knows the header's shape; a layout
+// change must also bump formatVersion.
+const rowHeaderSize = 16
 
-func makeRow(tuple []byte) []byte  { return append([]byte{rowLive}, tuple...) }
-func rowIsDeleted(row []byte) bool { return row[0] == rowDeleted }
-func rowTuple(row []byte) []byte   { return row[rowHeaderSize:] }
-func setRowDeleted(row []byte, deleted bool) {
-	row[0] = rowLive
-	if deleted {
-		row[0] = rowDeleted
-	}
+func makeRow(xmin transaction.TxnID, tuple []byte) []byte {
+	row := make([]byte, rowHeaderSize, rowHeaderSize+len(tuple))
+	binary.LittleEndian.PutUint64(row[0:8], uint64(xmin))
+	return append(row, tuple...)
+}
+func rowXmin(row []byte) transaction.TxnID {
+	return transaction.TxnID(binary.LittleEndian.Uint64(row[0:8]))
+}
+func rowXmax(row []byte) transaction.TxnID {
+	return transaction.TxnID(binary.LittleEndian.Uint64(row[8:16]))
+}
+func setRowXmax(row []byte, x transaction.TxnID) {
+	binary.LittleEndian.PutUint64(row[8:16], uint64(x))
+}
+func rowTuple(row []byte) []byte { return row[rowHeaderSize:] }
+
+// visibility decides which versions a scan returns. nil means the frozen
+// world: only versions created outside any transaction and never deleted
+// (catalog rows, executor tests).
+type visibility func(xmin, xmax transaction.TxnID) bool
+
+func frozenOnly(xmin, xmax transaction.TxnID) bool {
+	return xmin == transaction.Frozen && xmax == 0
 }
 
-// Insert encodes t against the table schema and appends it as a live row.
-// It takes no transaction lock and registers no undo: it is for loading the
-// catalog and for executor tests. SQL INSERT goes through Tx.insertRow.
+// Insert encodes t and appends it as a frozen version, visible to everyone
+// at once. It bypasses transactions: it is for the catalog and for
+// executor tests. SQL INSERT goes through Tx.
 func (ti *TableInfo) Insert(t Tuple) (storage.RID, error) {
 	b, err := EncodeTuple(ti.Schema, t)
 	if err != nil {
 		return storage.RID{}, err
 	}
-	return ti.insertEncoded(b)
+	return ti.insertVersion(transaction.Frozen, b)
 }
 
-func (ti *TableInfo) insertEncoded(b []byte) (storage.RID, error) {
-	row := makeRow(b)
+func (ti *TableInfo) insertVersion(xmin transaction.TxnID, b []byte) (storage.RID, error) {
+	row := makeRow(xmin, b)
 	if len(row) > storage.MaxHeapTupleSize {
 		return storage.RID{}, fmt.Errorf("%w: row is %d bytes", storage.ErrTupleTooLarge, len(row))
 	}
@@ -77,36 +89,38 @@ func (ti *TableInfo) insertEncoded(b []byte) (storage.RID, error) {
 	return ti.Heap.Insert(row)
 }
 
-// setDeleted flips the delete flag of the row at rid in place.
-func (ti *TableInfo) setDeleted(rid storage.RID, deleted bool) error {
+// stampXmax marks the version at rid deleted by t. Reading the current xmax,
+// checking it with Claim and writing the new one happen under the latch, so
+// two transactions can never both stamp the same version.
+func (ti *TableInfo) stampXmax(m *transaction.Manager, t *transaction.Txn, rid storage.RID) error {
 	ti.latch.Lock()
 	defer ti.latch.Unlock()
 	row, err := ti.Heap.Get(rid)
 	if err != nil {
 		return err
 	}
-	setRowDeleted(row, deleted)
+	if err := m.Claim(t, rowXmax(row)); err != nil {
+		return err
+	}
+	setRowXmax(row, t.ID())
 	return ti.Heap.Overwrite(rid, row)
 }
 
-// remove deletes the row at rid physically.
-func (ti *TableInfo) remove(rid storage.RID) error {
-	ti.latch.Lock()
-	defer ti.latch.Unlock()
-	return ti.Heap.Delete(rid)
-}
-
-// rowIter returns live rows in RID order, taking the latch per row so other
-// transactions' heap calls interleave between rows.
+// rowIter returns the versions vis accepts, in RID order, taking the latch
+// per row so other transactions' heap calls interleave between rows.
 type rowIter struct {
-	ti *TableInfo
-	it *storage.TableIterator
+	ti  *TableInfo
+	it  *storage.TableIterator
+	vis visibility
 }
 
-func (ti *TableInfo) rows() *rowIter {
+func (ti *TableInfo) rows(vis visibility) *rowIter {
+	if vis == nil {
+		vis = frozenOnly
+	}
 	ti.latch.Lock()
 	defer ti.latch.Unlock()
-	return &rowIter{ti: ti, it: ti.Heap.Iterator()}
+	return &rowIter{ti: ti, it: ti.Heap.Iterator(), vis: vis}
 }
 
 func (r *rowIter) Next() (storage.RID, Tuple, bool, error) {
@@ -120,7 +134,7 @@ func (r *rowIter) Next() (storage.RID, Tuple, bool, error) {
 		if len(b) < rowHeaderSize {
 			return storage.RID{}, nil, false, fmt.Errorf("%w: short row at %v", errCorruptTuple, rid)
 		}
-		if rowIsDeleted(b) {
+		if !r.vis(rowXmin(b), rowXmax(b)) {
 			continue
 		}
 		t, err := DecodeTuple(r.ti.Schema, rowTuple(b))
@@ -128,12 +142,11 @@ func (r *rowIter) Next() (storage.RID, Tuple, bool, error) {
 	}
 }
 
-// count returns the number of live rows; the planner uses it to pick the
-// hash-join build side. It takes no transaction lock, so it may count rows
-// of uncommitted transactions; that only affects a heuristic.
-func (ti *TableInfo) count() (int, error) {
+// count returns the number of rows vis accepts; the planner uses it to pick
+// the hash-join build side.
+func (ti *TableInfo) count(vis visibility) (int, error) {
 	n := 0
-	it := ti.rows()
+	it := ti.rows(vis)
 	for {
 		_, _, ok, err := it.Next()
 		if err != nil || !ok {
@@ -170,7 +183,8 @@ var (
 //
 //	1  Phase 2: rows are bare encoded tuples (no FORMAT file)
 //	2  Phase 3a: one header byte (delete flag) before each tuple
-const formatVersion = 2
+//	3  Phase 3b: xmin/xmax version header (16 bytes); TXNLOG status log
+const formatVersion = 3
 
 const formatFile = "FORMAT"
 
@@ -210,7 +224,7 @@ func OpenCatalog(dir string, poolSize int) (*Catalog, error) {
 	}
 	c.meta = meta
 
-	it := meta.rows()
+	it := meta.rows(nil)
 	for {
 		_, row, ok, err := it.Next()
 		if err != nil {

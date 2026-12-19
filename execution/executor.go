@@ -3,8 +3,6 @@ package execution
 import (
 	"fmt"
 	"sort"
-
-	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
 // Executor is a Volcano-style iterator. Init (re)starts it from the
@@ -13,8 +11,8 @@ import (
 //
 // Executors never hold a buffer-pool pin between calls (SeqScan relies on
 // storage.TableIterator for that), so abandoning a plan midway leaks no
-// frame. Transaction locks taken in Init are held until the transaction
-// ends (strict 2PL), not until the executor finishes.
+// frame, and readers take no locks (MVCC), so there is nothing else to
+// release.
 type Executor interface {
 	Schema() *Schema
 	Init() error
@@ -44,36 +42,37 @@ func Collect(e Executor) ([]Tuple, error) {
 type seqScan struct {
 	table  *TableInfo
 	schema *Schema
-	tx     *Tx // nil: no locking (executor tests)
+	rc     *readCtx // nil: frozen rows only (executor tests)
 	it     *rowIter
 }
 
-// NewSeqScan scans every live row of table; alias qualifies its columns.
-// It takes no transaction locks; the planner uses newTxnSeqScan.
+// NewSeqScan scans the frozen (non-transactional) rows of table; alias
+// qualifies its columns. The planner uses newTxnSeqScan.
 func NewSeqScan(table *TableInfo, alias string) Executor {
 	return newTxnSeqScan(nil, table, alias)
 }
 
-// newTxnSeqScan scans under tx, taking a table-level S lock in Init. A
-// whole-table S lock (rather than S locks on the rows read) is what keeps
-// the scan free of phantoms: an INSERT needs IX on the table, which S
-// blocks until this transaction ends.
-func newTxnSeqScan(tx *Tx, table *TableInfo, alias string) Executor {
+// newTxnSeqScan scans the versions visible in rc's snapshot. In Init it
+// records a table-level SSI read, so a concurrent writer of any row of the
+// table, including an insert (a phantom), forms a rw-dependency.
+func newTxnSeqScan(rc *readCtx, table *TableInfo, alias string) Executor {
 	cols := append([]Column(nil), table.Schema.Columns...)
 	for i := range cols {
 		cols[i].Table = alias
 	}
-	return &seqScan{table: table, schema: NewSchema(cols...), tx: tx}
+	return &seqScan{table: table, schema: NewSchema(cols...), rc: rc}
 }
 
 func (s *seqScan) Schema() *Schema { return s.schema }
 func (s *seqScan) Init() error {
-	if s.tx != nil {
-		if err := s.tx.lock(transaction.TableResource(s.table.Name), transaction.S); err != nil {
+	var vis visibility
+	if s.rc != nil {
+		if err := s.rc.onRead(s.table.Name); err != nil {
 			return err
 		}
+		vis = s.rc.visible
 	}
-	s.it = s.table.rows()
+	s.it = s.table.rows(vis)
 	return nil
 }
 func (s *seqScan) Next() (Tuple, bool, error) {
