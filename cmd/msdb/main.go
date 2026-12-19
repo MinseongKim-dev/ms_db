@@ -1,5 +1,6 @@
 // Command msdb runs MS_DB tools. With --studio it serves the Glass-Box
-// Studio on a demo index.
+// Studio on a demo index; with --cluster it runs one node of a
+// Raft-replicated SQL cluster.
 package main
 
 import (
@@ -21,10 +22,24 @@ func main() {
 	pool := flag.Int("pool", 16, "buffer pool frames")
 	leaf := flag.Int("leaf", 4, "B+Tree max keys per leaf")
 	internal := flag.Int("internal", 4, "B+Tree max keys per internal node")
+	clusterID := flag.Int("cluster-id", -1, "this node's index in --cluster")
+	clusterPeers := flag.String("cluster", "", "comma-separated Raft addresses of every node")
+	httpAddr := flag.String("http", "127.0.0.1:8001", "SQL HTTP listen address (cluster mode)")
+	dataDir := flag.String("data", "", "data directory (cluster mode)")
 	flag.Parse()
 
+	if *clusterPeers != "" {
+		if *dataDir == "" {
+			log.Fatal("--data is required in cluster mode")
+		}
+		if err := runCluster(*clusterID, *clusterPeers, *httpAddr, *dataDir); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if !*studioMode {
 		fmt.Fprintln(os.Stderr, "usage: msdb --studio [--addr host:port] [--pool N] [--leaf N] [--internal N]")
+		fmt.Fprintln(os.Stderr, "       msdb --cluster a,b,c --cluster-id N --http host:port --data DIR")
 		os.Exit(2)
 	}
 

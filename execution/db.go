@@ -99,6 +99,30 @@ func (db *DB) Close() error {
 	return err
 }
 
+// Query runs a SELECT on the latest committed snapshot without starting a
+// transaction: it commits nothing and allocates no CSN, so it leaves no
+// trace in the database. (A replica answering local reads with Exec would
+// advance its own CSN counter and drift from the others.)
+func (db *DB) Query(query string) (*Result, error) {
+	st, err := sql.Parse(query)
+	if err != nil {
+		return nil, err
+	}
+	sel, ok := st.(*sql.Select)
+	if !ok {
+		return nil, fmt.Errorf("execution: Query accepts only SELECT")
+	}
+	rc := db.latestRC()
+	if sel.AsOf != nil {
+		snap, err := db.txm.SnapshotAt(transaction.CSN(*sel.AsOf))
+		if err != nil {
+			return nil, err
+		}
+		rc.snap = snap
+	}
+	return db.runSelect(rc, sel)
+}
+
 // LastCSN is the commit sequence number of the latest commit.
 func (db *DB) LastCSN() transaction.CSN { return db.txm.LastCSN() }
 
