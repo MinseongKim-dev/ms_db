@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/MinseongKim-dev/ms_db/execution"
 	"github.com/MinseongKim-dev/ms_db/recovery"
@@ -21,6 +23,10 @@ type DB struct {
 	*execution.DB
 	wal  *recovery.WAL
 	lock *os.File // flock on dir/LOCK: one process per directory
+
+	ckptBytes   atomic.Int64 // checkpoint when the log grows past this (0: never)
+	checkpoints atomic.Uint64
+	stop, done  chan struct{}
 
 	// Recovery reports what the recovery run at Open did.
 	Recovery *recovery.Report
@@ -71,7 +77,65 @@ func Open(dir string, opts *execution.Options) (*DB, error) {
 		wal.Close()
 		return fail(err)
 	}
-	return &DB{DB: db, wal: wal, lock: lock, Recovery: rep}, nil
+	d := &DB{DB: db, wal: wal, lock: lock, Recovery: rep, stop: make(chan struct{}), done: make(chan struct{})}
+	d.ckptBytes.Store(DefaultCheckpointBytes)
+	go d.checkpointer()
+	return d, nil
+}
+
+// DefaultCheckpointBytes is the log size that triggers a runtime
+// checkpoint.
+const DefaultCheckpointBytes = 8 << 20
+
+// SetCheckpointBytes changes the log size that triggers a runtime
+// checkpoint; 0 turns runtime checkpoints off.
+func (d *DB) SetCheckpointBytes(n int64) { d.ckptBytes.Store(n) }
+
+// Checkpoint writes every dirty table page to disk and empties the log,
+// while transactions keep running (they are paused only for the flush).
+// Recovery after it starts from an empty log.
+func (d *DB) Checkpoint() error {
+	if err := d.DB.Checkpoint(d.wal.Checkpoint); err != nil {
+		return err
+	}
+	d.checkpoints.Add(1)
+	return nil
+}
+
+// WALStats is what observers (Studio) show about the log.
+type WALStats struct {
+	Bytes       int64  `json:"bytes"`
+	NextLSN     uint64 `json:"nextLSN"`
+	FlushedLSN  uint64 `json:"flushedLSN"`
+	Flushes     uint64 `json:"flushes"`
+	Checkpoints uint64 `json:"checkpoints"`
+}
+
+// WAL reports the log's current state.
+func (d *DB) WAL() WALStats {
+	return WALStats{
+		Bytes: d.wal.Size(), NextLSN: uint64(d.wal.NextLSN()), FlushedLSN: uint64(d.wal.FlushedLSN()),
+		Flushes: d.wal.Syncs(), Checkpoints: d.checkpoints.Load(),
+	}
+}
+
+// checkpointer runs a checkpoint whenever the log outgrows ckptBytes, so a
+// long-running database does not grow its log (and its recovery time)
+// without bound.
+func (d *DB) checkpointer() {
+	defer close(d.done)
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-d.stop:
+			return
+		case <-tick.C:
+			if n := d.ckptBytes.Load(); n > 0 && d.wal.Size() > n {
+				d.Checkpoint() // a failure leaves the log as it was; retried next tick
+			}
+		}
+	}
 }
 
 // lockDir takes an exclusive, non-blocking flock on dir/LOCK. Two
@@ -93,6 +157,8 @@ func lockDir(dir string) (*os.File, error) {
 // still open are lost as in a crash; their records stay in the log so the
 // next Open undoes them.
 func (d *DB) Close() error {
+	close(d.stop)
+	<-d.done
 	active := d.ActiveTxns()
 	err := d.DB.Close()
 	if err == nil && active == 0 {

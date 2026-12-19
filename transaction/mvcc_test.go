@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func openMgr(t *testing.T) (*Manager, string) {
@@ -426,5 +427,141 @@ func TestApplyIndexInCommitRecord(t *testing.T) {
 	defer m2.Close()
 	if got := m2.AppliedIndex(); got != 5 {
 		t.Fatalf("after reopen AppliedIndex = %d, want 5", got)
+	}
+}
+
+// TestGroupCommitVisibilityAndBatching holds the first group fsync open
+// and checks the group-commit contract:
+//   - a commit waiting for its fsync is not visible to anyone yet (a crash
+//     at this point would lose it);
+//   - it already counts as committed for write conflicts (the decision is
+//     final);
+//   - commits that arrive meanwhile are covered by one later fsync, and
+//     all become visible in CSN order.
+func TestGroupCommitVisibilityAndBatching(t *testing.T) {
+	m, _ := openMgr(t)
+	t.Cleanup(func() { m.Close() }) // runs after holdSync releases (LIFO)
+	release, entered := holdSync(t)
+
+	first, _ := m.Begin()
+	victim, _ := m.Begin() // will try to supersede first's row
+	done := make(chan CSN)
+	go func() {
+		csn, err := m.Commit(first)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- csn
+	}()
+	<-entered // first's fsync is in flight
+	if got := m.LastCSN(); got != 0 {
+		t.Fatalf("lastCSN %d while the only commit is not durable", got)
+	}
+	if m.Visible(m.Latest(), first.ID(), 0) {
+		t.Fatal("row of a not-yet-durable commit is visible")
+	}
+	if err := m.Claim(victim, first.ID()); !errors.Is(err, ErrSerialization) {
+		t.Fatalf("Claim against a committing transaction: %v", err)
+	}
+
+	// Five more commits pile up behind the fsync in flight.
+	const more = 5
+	var wg sync.WaitGroup
+	for i := 0; i < more; i++ {
+		tx, _ := m.Begin()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := m.Commit(tx); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	waitFor(t, func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return len(m.pending) == 1+more
+	})
+	release() // this and later fsyncs run freely
+	if csn := <-done; csn != 1 {
+		t.Fatalf("first commit got CSN %d", csn)
+	}
+	wg.Wait()
+	if got := m.LastCSN(); got != 1+more {
+		t.Fatalf("lastCSN %d, want %d", got, 1+more)
+	}
+	if s := m.Syncs(); s != 2 {
+		t.Fatalf("%d fsyncs for %d commits, want 2 (one in flight + one group)", s, 1+more)
+	}
+	if !m.Visible(m.Latest(), first.ID(), 0) {
+		t.Fatal("durable commit not visible")
+	}
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	for i := 0; i < 2000; i++ {
+		if cond() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("condition never held")
+}
+
+// holdSync makes the next group fsync wait until release is called; entered
+// receives once that fsync is in flight. Later fsyncs run freely, and the
+// hold is released at cleanup even if the test fails first (so Close does
+// not wait forever).
+func holdSync(t *testing.T) (release func(), entered chan struct{}) {
+	gate := make(chan struct{})
+	entered = make(chan struct{}, 64)
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	syncHook = func() {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-gate
+	}
+	t.Cleanup(func() { release(); syncHook = nil })
+	return release, entered
+}
+
+// TestCommittingTxnNotPruned: while T's commit waits for its fsync, T is
+// invisible, so a transaction that begins now overlaps T and must get the
+// rw edge when it reads what T wrote, even if a prune (here triggered by
+// another transaction's abort) runs in between with no other active
+// transaction.
+func TestCommittingTxnNotPruned(t *testing.T) {
+	m, _ := openMgr(t)
+	t.Cleanup(func() { m.Close() }) // runs after holdSync releases (LIFO)
+	release, entered := holdSync(t)
+
+	w, _ := m.Begin()
+	if err := m.RecordWrite(w, "x"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error)
+	go func() { _, err := m.Commit(w); done <- err }()
+	<-entered
+
+	other, _ := m.Begin()
+	m.Abort(other) // prunes with no active transaction
+
+	r, _ := m.Begin()
+	if err := m.RecordRead(r, "x"); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	edge := r.out[w]
+	m.mu.Unlock()
+	if !edge {
+		t.Fatal("reader of x has no rw edge to the committing writer of x")
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }

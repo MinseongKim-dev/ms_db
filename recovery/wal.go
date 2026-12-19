@@ -49,6 +49,14 @@ type Entry struct {
 // WAL is the write-ahead log. Records are appended to an in-memory buffer
 // and reach the file (and fsync) on FlushUpTo/Flush.
 //
+// Group commit: the write and fsync run without holding mu, so other
+// transactions keep appending meanwhile. Only one flush is in flight at a
+// time; a caller whose record is not covered by it waits, and the next
+// flush takes everything appended so far, so N concurrent committers pay
+// for about two fsyncs instead of N. A failed write or fsync poisons the
+// log (failed): after a failed fsync the kernel may have dropped the dirty
+// pages, so retrying could report data durable that is not.
+//
 // File layout: a 16-byte header (magic, base LSN) followed by records, each
 // "length | crc32 | payload". A record's LSN is the base plus its offset
 // after the header, plus one, so LSNs only grow, even across Checkpoint,
@@ -56,10 +64,15 @@ type Entry struct {
 // disk stay older than every new record.
 type WAL struct {
 	mu       sync.Mutex
+	cond     *sync.Cond // on mu: a flush finished
 	path     string
 	f        *os.File
 	base     storage.LSN
 	durable  int64  // bytes of records on disk after the header
+	inflight int64  // bytes being written by the flush in flight
+	flushing bool   // a flush is writing/fsyncing without mu
+	failed   error  // sticky write/fsync failure
+	syncs    uint64 // completed fsyncs (for tests and observers)
 	buf      []byte // appended, not yet written
 	flushed  storage.LSN
 	lastLSN  map[uint64]storage.LSN // per transaction, for Prev chains
@@ -68,6 +81,9 @@ type WAL struct {
 	// the last checkpoint (key "file/page").
 	imaged map[string]bool
 }
+
+// flushHook, if set (tests only), runs before each group flush's I/O.
+var flushHook func()
 
 // OpenWAL opens (or creates) the log at path. A torn record at the tail,
 // left by a crash in the middle of a write, is cut off: it was never
@@ -78,6 +94,7 @@ func OpenWAL(path string) (*WAL, error) {
 		return nil, err
 	}
 	w := &WAL{path: path, f: f, lastLSN: map[uint64]storage.LSN{}, imaged: map[string]bool{}}
+	w.cond = sync.NewCond(&w.mu)
 	fail := func(err error) (*WAL, error) { f.Close(); return nil, err }
 
 	hdr := make([]byte, walHeaderSize)
@@ -213,11 +230,14 @@ func (w *WAL) append(e Entry) (storage.LSN, error) {
 	if w.f == nil {
 		return 0, errors.New("recovery: WAL is closed")
 	}
+	if w.failed != nil {
+		return 0, w.failed
+	}
 	if e.Txn != 0 {
 		e.Prev = w.lastLSN[e.Txn]
 	}
 	payload := encode(e)
-	lsn := w.lsnAt(w.durable + int64(len(w.buf)))
+	lsn := w.lsnAt(w.durable + w.inflight + int64(len(w.buf)))
 	var hdr [recHeaderSize]byte
 	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(payload)))
 	binary.LittleEndian.PutUint32(hdr[4:8], crc32.ChecksumIEEE(payload))
@@ -233,15 +253,28 @@ func (w *WAL) append(e Entry) (storage.LSN, error) {
 	return lsn, nil
 }
 
-// FlushUpTo makes every record up to lsn durable (storage.Logger). It
-// writes the whole buffer: group commit for free.
+// FlushUpTo makes every record up to lsn durable (storage.Logger).
 func (w *WAL) FlushUpTo(lsn storage.LSN) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if lsn <= w.flushed {
-		return nil
+	for {
+		if w.failed != nil {
+			return w.failed
+		}
+		if lsn <= w.flushed {
+			return nil
+		}
+		if w.flushing {
+			w.cond.Wait() // the flush in flight may cover lsn
+			continue
+		}
+		if len(w.buf) == 0 {
+			return nil // lsn was never appended
+		}
+		if err := w.flushOnce(); err != nil {
+			return err
+		}
 	}
-	return w.flushLocked()
 }
 
 // Flush makes every appended record durable.
@@ -251,23 +284,86 @@ func (w *WAL) Flush() error {
 	return w.flushLocked()
 }
 
+// flushLocked waits for any flush in flight and then flushes until the
+// buffer is empty. Caller holds mu (released while writing).
 func (w *WAL) flushLocked() error {
-	if len(w.buf) == 0 {
-		return nil
+	for {
+		if w.failed != nil {
+			return w.failed
+		}
+		if w.flushing {
+			w.cond.Wait()
+			continue
+		}
+		if len(w.buf) == 0 {
+			return nil
+		}
+		if err := w.flushOnce(); err != nil {
+			return err
+		}
 	}
+}
+
+// flushOnce writes and fsyncs the current buffer as one group. Caller holds
+// mu, no flush is in flight and buf is not empty; mu is released during
+// the I/O, so appends continue into a fresh buffer (their LSNs account for
+// the bytes in flight).
+func (w *WAL) flushOnce() error {
 	if w.f == nil {
 		return errors.New("recovery: WAL is closed")
 	}
-	if _, err := w.f.WriteAt(w.buf, walHeaderSize+w.durable); err != nil {
-		return err
+	data, target, f := w.buf, w.lastSeen, w.f
+	off := walHeaderSize + w.durable
+	w.buf, w.inflight, w.flushing = nil, int64(len(data)), true
+
+	w.mu.Unlock()
+	if flushHook != nil {
+		flushHook()
 	}
-	if err := w.f.Sync(); err != nil {
-		return err
+	_, err := f.WriteAt(data, off)
+	if err == nil {
+		err = f.Sync()
 	}
-	w.durable += int64(len(w.buf))
-	w.buf = w.buf[:0]
-	w.flushed = w.lastSeen
+	w.mu.Lock()
+
+	w.flushing, w.inflight = false, 0
+	defer w.cond.Broadcast()
+	if err != nil {
+		w.failed = fmt.Errorf("recovery: WAL flush failed: %w", err)
+		return w.failed
+	}
+	w.durable += int64(len(data))
+	w.flushed = target
+	w.syncs++
 	return nil
+}
+
+// Size is the log's length in bytes after the header, including records
+// not yet flushed.
+func (w *WAL) Size() int64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.durable + w.inflight + int64(len(w.buf))
+}
+
+// NextLSN is the LSN the next record will get; FlushedLSN the last durable.
+func (w *WAL) NextLSN() storage.LSN {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lsnAt(w.durable + w.inflight + int64(len(w.buf)))
+}
+
+func (w *WAL) FlushedLSN() storage.LSN {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.flushed
+}
+
+// Syncs counts completed group flushes (one fsync each).
+func (w *WAL) Syncs() uint64 {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.syncs
 }
 
 // Entries returns every durable record, oldest first.
@@ -350,6 +446,9 @@ func (w *WAL) Close() error {
 		return nil
 	}
 	err := w.flushLocked()
+	for w.flushing { // flushLocked returns early only on failure
+		w.cond.Wait()
+	}
 	if cerr := w.f.Close(); err == nil {
 		err = cerr
 	}

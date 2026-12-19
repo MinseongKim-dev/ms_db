@@ -450,6 +450,44 @@ func (c *Catalog) PinnedPages() int {
 	return n
 }
 
+// Checkpoint writes every dirty heap page to disk and fsyncs the files, then
+// runs truncate (which empties the write-ahead log) before any heap can
+// change again. It holds the catalog lock and every table latch throughout:
+// every heap change happens under one of them, so no change can be logged
+// between a page's flush and the truncation (its record would be dropped
+// while the page on disk lacks the change).
+//
+// Transactions may be active: under MVCC an uncommitted version needs no
+// physical undo to stay invisible (its xmin is not committed in TXNLOG, and
+// its xmax stamps are ignored), so losing the log records of in-flight
+// transactions only leaves invisible garbage behind, never wrong answers.
+// Index files are derived data and are not flushed.
+func (c *Catalog) Checkpoint(truncate func() error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	all := make([]*TableInfo, 0, len(c.tables)+1)
+	for _, ti := range c.tables {
+		all = append(all, ti)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
+	if c.meta != nil {
+		all = append(all, c.meta)
+	}
+	for _, ti := range all {
+		ti.latch.Lock()
+		defer ti.latch.Unlock()
+	}
+	for _, ti := range all {
+		if err := ti.bp.FlushAll(); err != nil {
+			return err
+		}
+		if err := ti.dm.Sync(); err != nil {
+			return err
+		}
+	}
+	return truncate()
+}
+
 // Close flushes every pool and closes every file, returning the first error.
 func (c *Catalog) Close() error {
 	c.mu.Lock()

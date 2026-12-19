@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MinseongKim-dev/ms_db/execution"
 	"github.com/MinseongKim-dev/ms_db/storage"
@@ -87,6 +88,12 @@ func apply(m map[int]int, ops []op) {
 // It then crashes again straight after recovery and checks again, and
 // finally closes cleanly and reopens.
 func TestCrashRecoveryMatchesModel(t *testing.T) {
+	totalCheckpoints, totalTears := 0, 0
+	defer func() {
+		if !t.Failed() && (totalCheckpoints == 0 || totalTears < 20) {
+			t.Errorf("model too weak: %d checkpoints, %d torn pages over all seeds", totalCheckpoints, totalTears)
+		}
+	}()
 	for seed := int64(0); seed < 40; seed++ {
 		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) {
 			r := rand.New(rand.NewSource(seed))
@@ -98,6 +105,7 @@ func TestCrashRecoveryMatchesModel(t *testing.T) {
 			committed := map[int]int{}
 			nextKey := 0
 			var txs []*openTx
+			checkpoints := 0
 			steps := 20 + r.Intn(120)
 
 			for step := 0; step < steps; step++ {
@@ -154,6 +162,14 @@ func TestCrashRecoveryMatchesModel(t *testing.T) {
 					} else if !errors.Is(err, transaction.ErrSerialization) {
 						t.Fatalf("commit: %v", err)
 					}
+				case c == 8 && r.Intn(3) == 0:
+					// Runtime checkpoint with transactions still open:
+					// their earlier records leave the log, and must not be
+					// needed for a correct answer after the crash.
+					if err := db.Checkpoint(); err != nil {
+						t.Fatal(err)
+					}
+					checkpoints++
 				default: // autocommit insert
 					nextKey++
 					v := r.Intn(1000)
@@ -165,10 +181,13 @@ func TestCrashRecoveryMatchesModel(t *testing.T) {
 				}
 			}
 			want := modelString(committed)
+			totalCheckpoints += checkpoints
 
 			// Crash: drop db and every open tx on the floor, and tear one
 			// page of the table file as if the crash hit mid-write.
-			tearPage(t, filepath.Join(dir, "kv.tbl"), r)
+			if tearPage(t, filepath.Join(dir, "kv.tbl"), r, imagedPages(t, db, "kv.tbl")) {
+				totalTears++
+			}
 			crash(db)
 			db = mustOpen(t, dir)
 			if got := dump(t, db); got != want {
@@ -235,15 +254,33 @@ func TestCommittedWorkSurvivesWithoutPageFlush(t *testing.T) {
 // tearPage overwrites the second half of a random page of file with
 // garbage, bypassing the checksum: what a crash in the middle of a 4KB
 // write leaves behind.
-func tearPage(t *testing.T, file string, r *rand.Rand) {
+//
+// Only a page that may have been written since the last checkpoint can be
+// torn by a crash: candidates (when not nil) lists them. A page untouched
+// since the checkpoint is clean in the pool and never written again.
+func tearPage(t *testing.T, file string, r *rand.Rand, candidates []storage.PageID) bool {
 	t.Helper()
 	fi, err := os.Stat(file)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pages := fi.Size() / storage.PageSize
-	if pages == 0 {
-		return
+	var pick int64
+	if candidates != nil {
+		var ok []storage.PageID
+		for _, p := range candidates {
+			if int64(p) < pages {
+				ok = append(ok, p)
+			}
+		}
+		if len(ok) == 0 {
+			return false
+		}
+		pick = int64(ok[r.Intn(len(ok))])
+	} else if pages == 0 {
+		return false
+	} else {
+		pick = r.Int63n(pages)
 	}
 	f, err := os.OpenFile(file, os.O_WRONLY, 0)
 	if err != nil {
@@ -252,10 +289,11 @@ func tearPage(t *testing.T, file string, r *rand.Rand) {
 	defer f.Close()
 	junk := make([]byte, storage.PageSize/2)
 	r.Read(junk)
-	off := r.Int63n(pages)*storage.PageSize + storage.PageSize/2
+	off := pick*storage.PageSize + storage.PageSize/2
 	if _, err := f.WriteAt(junk, off); err != nil {
 		t.Fatal(err)
 	}
+	return true
 }
 
 // A crash right after a database and a table were created, before any
@@ -313,7 +351,14 @@ func TestPoolTooSmallIsRejected(t *testing.T) {
 // crash simulates the process dying: nothing is flushed or closed, but the
 // OS releases the directory lock, as it would for a dead process.
 func crash(db *DB) {
-	if db != nil && db.lock != nil {
+	if db == nil {
+		return
+	}
+	// A real crash also stops the background checkpointer; left running,
+	// it would flush this abandoned instance's pages under the new one.
+	close(db.stop)
+	<-db.done
+	if db.lock != nil {
 		db.lock.Close()
 	}
 }
@@ -388,5 +433,66 @@ func TestIndexRebuiltAfterCrash(t *testing.T) {
 	}
 	if len(db.Catalog().Indexes()) != 1 {
 		t.Fatal("index definition did not survive the crash")
+	}
+}
+
+// imagedPages lists the pages of file with a full image in the log: every
+// page changed (and so possibly written) since the last checkpoint. Reading
+// the entries flushes the log buffer, which is one of the states a crash
+// can leave too.
+func imagedPages(t *testing.T, db *DB, file string) []storage.PageID {
+	t.Helper()
+	entries, err := db.wal.Entries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := []storage.PageID{}
+	for _, e := range entries {
+		if e.Rec != nil && e.Rec.Kind == storage.LogHeapImage && e.Rec.File == file {
+			out = append(out, e.Rec.Page)
+		}
+	}
+	return out
+}
+
+// TestBackgroundCheckpointBoundsTheLog: with a small threshold the
+// checkpointer keeps the log short under a steady write load, and a crash
+// afterwards still recovers every acknowledged commit.
+func TestBackgroundCheckpointBoundsTheLog(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpen(t, dir)
+	db.SetCheckpointBytes(32 << 10)
+	if _, err := db.Exec("CREATE TABLE kv (k INT, v INT)"); err != nil {
+		t.Fatal(err)
+	}
+	open := db.Begin() // an open transaction must not stop checkpoints
+	if _, err := open.Exec("INSERT INTO kv VALUES (-5, -5)"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 600; i++ {
+		if _, err := db.Exec(fmt.Sprintf("INSERT INTO kv VALUES (%d, %d)", i, i)); err != nil {
+			t.Fatal(err)
+		}
+		if i%100 == 0 {
+			time.Sleep(150 * time.Millisecond) // let the checkpointer tick
+		}
+	}
+	time.Sleep(250 * time.Millisecond)
+	st := db.WAL()
+	if st.Checkpoints == 0 {
+		t.Fatalf("no background checkpoint ran: %+v", st)
+	}
+	if st.Bytes > 256<<10 {
+		t.Fatalf("log grew to %d bytes despite checkpoints", st.Bytes)
+	}
+	crash(db)
+	db = mustOpen(t, dir)
+	defer db.Close()
+	res, err := db.Exec("SELECT COUNT(*), MIN(k) FROM kv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(res.Rows[0][0], " ", res.Rows[0][1]); got != "600 0" {
+		t.Fatalf("after crash: %s, want 600 0 (the open insert of -5 must stay invisible)", got)
 	}
 }

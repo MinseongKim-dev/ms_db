@@ -138,13 +138,23 @@ type status struct {
 // committed is aborted after a restart. Each record is one Write; a failed
 // or short write is truncated away and poisons the manager (broken), so no
 // partial record can later be read as a commit. A torn last line left by a
-// crash is ignored and cut off on Open. The log is not fsynced: durability
-// comes with the WAL in Phase 4.
+// crash is ignored and cut off on Open.
+//
+// Group commit: a commit record is written under mu, in CSN order, but the
+// fsync that makes it durable runs without mu, and one fsync covers every
+// record written before it. A transaction is marked Committed (for SSI and
+// write-conflict checks) as soon as its record is written, since the
+// decision is final, but it becomes visible only when lastCSN reaches its
+// CSN, and lastCSN only advances over records that are durable. Every
+// snapshot is at most lastCSN, so no reader can see a commit that a crash
+// could still undo, and readers never wait on an fsync.
 type Manager struct {
 	mu       sync.Mutex
+	cond     *sync.Cond // on mu: a group fsync finished
 	nextID   TxnID
-	reserved TxnID // IDs below this are reserved in the log
-	lastCSN  CSN
+	reserved TxnID  // IDs below this are reserved in the log
+	lastCSN  CSN    // highest visible CSN: every commit up to it is durable
+	nextCSN  CSN    // highest CSN handed out (>= lastCSN)
 	applied  uint64 // highest apply index in a commit record
 	status   map[TxnID]status
 	active   map[*Txn]bool
@@ -157,6 +167,21 @@ type Manager struct {
 	log     *os.File // nil once closed
 	logSize int64    // bytes of complete records
 	broken  error    // set when a log write failed; refuses Begin/Commit
+
+	// Group commit state.
+	synced  int64           // log bytes known durable
+	syncing bool            // an fsync is running without mu
+	pending []pendingCommit // written, not yet durable, in CSN order
+	syncs   uint64          // completed group fsyncs
+}
+
+// syncHook, if set (tests only), runs before each group fsync, without mu.
+var syncHook func()
+
+type pendingCommit struct {
+	csn      CSN
+	end      int64 // log size once its record is written
+	applyIdx uint64
 }
 
 const reserveBlock = 1024
@@ -183,6 +208,9 @@ func Open(path string) (*Manager, error) {
 		return nil, err
 	}
 	m.log = f
+	m.cond = sync.NewCond(&m.mu)
+	m.synced = m.logSize
+	m.nextCSN = m.lastCSN
 	m.nextID = m.reserved
 	if m.nextID == 0 {
 		m.nextID = 1
@@ -267,6 +295,9 @@ func (m *Manager) Close() error {
 	defer m.mu.Unlock()
 	if m.log == nil {
 		return nil
+	}
+	for m.syncing {
+		m.cond.Wait()
 	}
 	err := m.log.Sync()
 	if cerr := m.log.Close(); err == nil {
@@ -512,7 +543,7 @@ func (m *Manager) Commit(t *Txn) (CSN, error) {
 		m.abortLocked(t)
 		return 0, fmt.Errorf("%w: read/write dependency cycle at commit", ErrSerialization)
 	}
-	csn := m.lastCSN + 1
+	csn := m.nextCSN + 1
 	rec := fmt.Sprintf("c %d %d\n", t.id, csn)
 	if t.applyIdx > 0 {
 		rec = fmt.Sprintf("c %d %d %d\n", t.id, csn, t.applyIdx)
@@ -521,25 +552,80 @@ func (m *Manager) Commit(t *Txn) (CSN, error) {
 		m.abortLocked(t)
 		return 0, fmt.Errorf("transaction: writing commit record: %w", err)
 	}
-	// The record is in the file, so from here on t is committed in memory.
-	// It must also be on stable storage before the commit is acknowledged;
-	// if the sync fails, the outcome after a crash is unknown (the record
-	// may or may not survive), so the error says so and the log is poisoned.
-	syncErr := m.log.Sync()
-	m.lastCSN = csn
-	if t.applyIdx > m.applied {
-		m.applied = t.applyIdx
-	}
+	// The record is in the file, so the decision is final: t counts as
+	// committed for conflict and SSI checks from now on. It stays invisible
+	// (lastCSN < csn) until the record is durable.
+	m.nextCSN = csn
+	end := m.logSize
+	m.pending = append(m.pending, pendingCommit{csn: csn, end: end, applyIdx: t.applyIdx})
 	t.state, t.csn = Committed, csn
 	m.status[t.id] = status{Committed, csn}
 	delete(m.active, t)
 	m.recent = append(m.recent, t)
+
+	for m.synced < end && m.broken == nil {
+		if m.syncing {
+			m.cond.Wait() // the fsync in flight may cover our record
+			continue
+		}
+		m.groupSync()
+	}
 	m.prune()
-	if syncErr != nil {
-		m.broken = fmt.Errorf("%w: sync: %v", ErrLogUnavailable, syncErr)
+	if m.synced < end {
+		// The sync failed: after a crash the record may or may not
+		// survive, so the outcome is unknown and the log is poisoned.
 		return csn, fmt.Errorf("transaction: commit of %d may not be durable: %w", t.id, m.broken)
 	}
 	return csn, nil
+}
+
+// groupSync fsyncs everything written to the log so far, without holding
+// mu, then publishes the commits it made durable. Caller holds mu and no
+// sync is running.
+func (m *Manager) groupSync() {
+	target, f := m.logSize, m.log
+	m.syncing = true
+	m.mu.Unlock()
+	if syncHook != nil {
+		syncHook()
+	}
+	err := f.Sync()
+	m.mu.Lock()
+	m.syncing = false
+	defer m.cond.Broadcast()
+	if err != nil {
+		m.broken = fmt.Errorf("%w: sync: %v", ErrLogUnavailable, err)
+		// The outcome of every unsynced commit is unknown now. Publish
+		// them anyway (as a single-threaded commit always did) so that
+		// lastCSN still covers every in-memory commit; the manager refuses
+		// all further work, and the next Open reads the log as it is.
+		m.publish(math.MaxInt64)
+		return
+	}
+	m.synced = target
+	m.syncs++
+	m.publish(target)
+}
+
+// publish makes visible, in CSN order, the pending commits whose records
+// end within the first upto log bytes. Caller holds mu.
+func (m *Manager) publish(upto int64) {
+	i := 0
+	for ; i < len(m.pending) && m.pending[i].end <= upto; i++ {
+		p := m.pending[i]
+		m.lastCSN = p.csn
+		if p.applyIdx > m.applied {
+			m.applied = p.applyIdx
+		}
+	}
+	m.pending = append(m.pending[:0], m.pending[i:]...)
+}
+
+// Syncs counts completed group fsyncs of commit records.
+func (m *Manager) Syncs() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.syncs
 }
 
 // Abort aborts t. Its versions become invisible and its xmax stamps are
@@ -563,9 +649,11 @@ func (m *Manager) abortLocked(t *Txn) {
 }
 
 // prune forgets committed transactions that no active transaction overlaps:
-// once every active snapshot includes T, no new rw edge can involve T.
+// once every active snapshot includes T, no new rw edge can involve T. A
+// commit that is not yet visible (csn > lastCSN) is never forgotten: the
+// next transaction to begin will not see it, so it overlaps that one.
 func (m *Manager) prune() {
-	oldest := CSN(math.MaxUint64)
+	oldest := m.lastCSN
 	for a := range m.active {
 		if a.snap.csn < oldest {
 			oldest = a.snap.csn

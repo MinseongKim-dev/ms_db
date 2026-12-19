@@ -109,6 +109,10 @@ func (db *DB) Close() error {
 	return err
 }
 
+// Checkpoint flushes every table and then calls truncate with all table
+// changes blocked; see Catalog.Checkpoint.
+func (db *DB) Checkpoint(truncate func() error) error { return db.cat.Checkpoint(truncate) }
+
 // Query runs a SELECT on the latest committed snapshot without starting a
 // transaction: it commits nothing and allocates no CSN, so it leaves no
 // trace in the database. (A replica answering local reads with Exec would
