@@ -105,6 +105,27 @@ func (rf *Raft) State() (term int, isLeader bool) {
 	return rf.term, rf.role == leader
 }
 
+// Stats is a read-only picture of a node for observers (Studio).
+type Stats struct {
+	ID          int    `json:"id"`
+	Term        int    `json:"term"`
+	Role        string `json:"role"`
+	Leader      int    `json:"leader"` // last known leader, -1 unknown
+	CommitIndex int    `json:"commitIndex"`
+	LastApplied int    `json:"lastApplied"`
+	LogLen      int    `json:"logLen"` // entries, excluding the sentinel
+}
+
+// Stats reports the node's state.
+func (rf *Raft) Stats() Stats {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return Stats{
+		ID: rf.me, Term: rf.term, Role: [...]string{"follower", "candidate", "leader"}[rf.role],
+		Leader: rf.leaderID, CommitIndex: rf.commitIndex, LastApplied: rf.lastApplied, LogLen: len(rf.log) - 1,
+	}
+}
+
 // Start proposes command. If this node is not the leader it returns false
 // at once. Otherwise it returns the index the command will have if it is
 // ever committed, and the current term. There is no guarantee it commits:

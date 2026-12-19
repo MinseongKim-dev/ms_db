@@ -8,6 +8,7 @@ import (
 
 	"github.com/MinseongKim-dev/ms_db/execution/sql"
 	"github.com/MinseongKim-dev/ms_db/storage"
+	"github.com/MinseongKim-dev/ms_db/telemetry"
 	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
@@ -107,6 +108,30 @@ func (db *DB) Close() error {
 		err = lerr
 	}
 	return err
+}
+
+// SetTelemetry attaches an event bus to the transaction manager.
+func (db *DB) SetTelemetry(b *telemetry.Bus) { db.txm.SetTelemetry(b) }
+
+// TxnStats reports the transaction manager's counters.
+func (db *DB) TxnStats() transaction.Stats { return db.txm.Stats() }
+
+// AccessPath reports how a single-table SELECT would read its table:
+// "seq" or "index <name> [lo, hi]"; "" for anything else.
+func (db *DB) AccessPath(query string) (string, error) {
+	st, err := sql.Parse(query)
+	if err != nil {
+		return "", err
+	}
+	s, ok := st.(*sql.Select)
+	if !ok || s.Join != nil {
+		return "", nil
+	}
+	ti, err := db.cat.Table(s.From.Name)
+	if err != nil {
+		return "", err
+	}
+	return newTxnScan(nil, ti, s.From.Alias, s.Where).(*seqScan).AccessPath(), nil
 }
 
 // Checkpoint flushes every table and then calls truncate with all table

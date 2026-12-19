@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"github.com/MinseongKim-dev/ms_db/storage"
+	"github.com/MinseongKim-dev/ms_db/telemetry"
 )
 
 // Record types in the log.
@@ -73,6 +74,7 @@ type WAL struct {
 	flushing bool   // a flush is writing/fsyncing without mu
 	failed   error  // sticky write/fsync failure
 	syncs    uint64 // completed fsyncs (for tests and observers)
+	tel      *telemetry.Bus
 	buf      []byte // appended, not yet written
 	flushed  storage.LSN
 	lastLSN  map[uint64]storage.LSN // per transaction, for Prev chains
@@ -335,7 +337,15 @@ func (w *WAL) flushOnce() error {
 	w.durable += int64(len(data))
 	w.flushed = target
 	w.syncs++
+	w.tel.Emit(telemetry.WALFlush, 0, int64(len(data)))
 	return nil
+}
+
+// SetTelemetry attaches an event bus for WALFlush events.
+func (w *WAL) SetTelemetry(b *telemetry.Bus) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.tel = b
 }
 
 // Size is the log's length in bytes after the header, including records

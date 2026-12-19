@@ -1,4 +1,4 @@
-import type { Command } from './types'
+import type { Command, SQLResult } from './types'
 
 export async function runCommand(c: Command): Promise<number> {
   const res = await fetch('/api/workload', {
@@ -31,4 +31,19 @@ export function describe(c: Command): string {
     case 'delete_random': return `delete random ${c.count}`
     case 'reset': return 'reset'
   }
+}
+
+export async function runSQL(sql: string): Promise<SQLResult> {
+  const res = await fetch('/api/sql', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sql }),
+  })
+  if (!res.ok) throw new Error(await res.text())
+  return (await res.json()) as SQLResult
+}
+
+export async function checkpoint(): Promise<void> {
+  const res = await fetch('/api/checkpoint', { method: 'POST' })
+  if (!res.ok) throw new Error(await res.text())
 }

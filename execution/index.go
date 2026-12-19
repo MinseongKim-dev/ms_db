@@ -34,6 +34,7 @@ type Index struct {
 	Table  string
 	Column string
 	col    int
+	ti     *TableInfo
 
 	tree *storage.BTree
 	dm   *storage.DiskManager
@@ -41,7 +42,16 @@ type Index struct {
 }
 
 // Tree exposes the index's B+Tree for read-only observers (Studio).
+// Use Snapshot to read its shape consistently.
 func (ix *Index) Tree() *storage.BTree { return ix.tree }
+
+// Snapshot pictures the index's B+Tree under its table latch, so no insert
+// is half-way through a split while it is read.
+func (ix *Index) Snapshot(maxNodes int) (storage.TreeSnapshot, error) {
+	ix.ti.latch.Lock()
+	defer ix.ti.latch.Unlock()
+	return ix.tree.Snapshot(maxNodes)
+}
 
 // Pool exposes the index's buffer pool for read-only observers.
 func (ix *Index) Pool() *storage.BufferPool { return ix.bp }
@@ -95,7 +105,7 @@ func (c *Catalog) openIndex(name string, ti *TableInfo, column string) (*Index, 
 		dm.Close()
 		return nil, err
 	}
-	ix := &Index{Name: name, Table: ti.Name, Column: column, col: col, tree: tree, dm: dm, bp: bp}
+	ix := &Index{Name: name, Table: ti.Name, Column: column, col: col, ti: ti, tree: tree, dm: dm, bp: bp}
 
 	// Build under the latch, so no version is inserted between the scan
 	// and the moment the index joins ti.indexes.

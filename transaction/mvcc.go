@@ -36,6 +36,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/MinseongKim-dev/ms_db/telemetry"
 )
 
 var (
@@ -173,6 +175,34 @@ type Manager struct {
 	syncing bool            // an fsync is running without mu
 	pending []pendingCommit // written, not yet durable, in CSN order
 	syncs   uint64          // completed group fsyncs
+
+	tel                    *telemetry.Bus // optional observer
+	begun, commits, aborts uint64
+}
+
+// SetTelemetry attaches an event bus for TxnBegin/TxnCommit/TxnAbort.
+func (m *Manager) SetTelemetry(b *telemetry.Bus) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tel = b
+}
+
+// Stats are counters since Open, for observers.
+type Stats struct {
+	Active    int    `json:"active"`
+	LastCSN   CSN    `json:"lastCSN"`
+	Begun     uint64 `json:"begun"`
+	Committed uint64 `json:"committed"`
+	Aborted   uint64 `json:"aborted"`
+	Syncs     uint64 `json:"syncs"`
+}
+
+// Stats reports the manager's counters.
+func (m *Manager) Stats() Stats {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return Stats{Active: len(m.active), LastCSN: m.lastCSN, Begun: m.begun,
+		Committed: m.commits, Aborted: m.aborts, Syncs: m.syncs}
 }
 
 // syncHook, if set (tests only), runs before each group fsync, without mu.
@@ -344,6 +374,8 @@ func (m *Manager) Begin() (*Txn, error) {
 	m.nextID++
 	m.status[t.id] = status{state: Active}
 	m.active[t] = true
+	m.begun++
+	m.tel.Emit(telemetry.TxnBegin, 0, int64(t.id))
 	return t, nil
 }
 
@@ -562,6 +594,8 @@ func (m *Manager) Commit(t *Txn) (CSN, error) {
 	m.status[t.id] = status{Committed, csn}
 	delete(m.active, t)
 	m.recent = append(m.recent, t)
+	m.commits++
+	m.tel.Emit(telemetry.TxnCommit, 0, int64(csn))
 
 	for m.synced < end && m.broken == nil {
 		if m.syncing {
@@ -641,6 +675,8 @@ func (m *Manager) Abort(t *Txn) error {
 }
 
 func (m *Manager) abortLocked(t *Txn) {
+	m.aborts++
+	m.tel.Emit(telemetry.TxnAbort, 0, int64(t.id))
 	t.state = Aborted
 	m.status[t.id] = status{state: Aborted}
 	delete(m.active, t)

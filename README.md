@@ -10,13 +10,19 @@ A toy relational database engine written from scratch in Go, built as a learning
 | 4. Recovery | A write-ahead log and ARIES recovery (Analysis → Redo → Undo with CLRs), plus full page images to repair torn pages | `recovery/`, `engine/` |
 | 5. Consensus | Raft leader election and log replication over net/rpc, and SQL replicated through the log | `consensus/`, `cmd/msdb` |
 
-Glass-Box Studio (`studio/` + `web/`) shows the buffer pool frames, the B+Tree and engine events live.
+Glass-Box Studio (`studio/` + `web/`) runs on a real crash-safe database and shows it live:
+- a SQL console (sessions with BEGIN/COMMIT, and the access path the planner chose);
+- the `demo_k` index's B+Tree and buffer pool;
+- transaction and WAL counters, with a checkpoint button;
+- an `AS OF` time-travel slider;
+- with `--watch`, each Raft node's role, term, log and CSN.
 
 ## Running
 
 ```bash
 go test -race ./...    # every test, including crash injection and network partitions
-make studio            # Glass-Box Studio at http://127.0.0.1:7461
+make studio            # Glass-Box Studio at http://127.0.0.1:7461 (scratch database)
+bin/msdb --studio --data /tmp/db --watch 127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003
 
 # one crash-safe database (WAL + ARIES), over HTTP and an interactive SQL prompt
 go build -o bin/msdb ./cmd/msdb
@@ -31,11 +37,13 @@ bin/msdb --cluster $P --cluster-id 2 --http 127.0.0.1:8003 --data /tmp/n2 &
 curl -d 'CREATE TABLE kv (k INT, v INT)' 127.0.0.1:8001/sql   # a follower answers 421 with a leader hint
 curl -d 'INSERT INTO kv VALUES (1, 10)'  127.0.0.1:8001/sql
 curl -d 'SELECT * FROM kv'               127.0.0.1:8002/local  # that node's own copy, read without Raft
+# one transaction, exactly once: resending the same client/seq after a timeout never applies it twice
+curl -d '{"client":"app1","seq":1,"stmts":["INSERT INTO kv VALUES (2, 20)","UPDATE kv SET v = v + 1 WHERE k = 1"]}' 127.0.0.1:8001/txn
 ```
 
 ## SQL subset
 
-- **Statements:** `CREATE TABLE` (INT, VARCHAR), `INSERT … VALUES`, `UPDATE … SET`, `DELETE`, `SELECT`
+- **Statements:** `CREATE TABLE` (INT, VARCHAR), `CREATE INDEX name ON table (int_column)`, `INSERT … VALUES`, `UPDATE … SET`, `DELETE`, `SELECT`
 - **SELECT clauses:** `WHERE`, one `JOIN … ON`, `COUNT`/`SUM`/`MIN`/`MAX`, `GROUP BY`, `ORDER BY`, `AS OF <csn>`
 - **Expressions:** `+` and `-`
 - **Transactions:** `BEGIN`, `COMMIT`, `ROLLBACK` (in a `Session`)
@@ -56,9 +64,9 @@ Packages may only import downward: storage → transaction/execution → recover
 
 ## Known limits
 
-- **Storage:** no vacuum, so old row versions accumulate.
-- **Indexes:** the B+Tree is not used by SQL yet and is not WAL-logged.
-- **Recovery:** no fuzzy checkpoints; the log only shrinks at a clean shutdown.
-- **Raft:** no snapshots or membership changes. A restarted node keeps its copy (each node is a crash-safe engine) and applies only entries after the Raft index in its last commit record, but the Raft log itself is never compacted.
-- **Cluster clients:** no exactly-once deduplication, so a client that retries after a timeout may apply a write twice; multi-statement transactions are only available on a single node.
+- **Storage:** there is no vacuum, so old row versions (and their index entries) accumulate.
+- **Indexes:** only on INT columns, used for one-table `WHERE col op literal`. They are not WAL-logged: every open rebuilds them from the recovered heap.
+- **Recovery:** checkpoints are sharp, not fuzzy. They briefly block heap changes while the dirty pages are flushed, then empty the log. Transactions may stay open across a checkpoint, because MVCC needs no physical undo to keep their versions invisible.
+- **Raft:** no snapshots, log compaction or membership changes. A restarted node keeps its own copy and applies only the entries after the Raft index in its last commit record.
+- **Cluster clients:** exactly-once applies only to requests that carry a client ID and seq (`/txn`). Plain `/sql` writes can apply twice if the client retries after a timeout. A duplicate's answer holds only RowsAffected and CSN, not SELECT rows.
 - **SSI:** read tracking is per table, so transactions that touch different rows of the same table can still abort each other.

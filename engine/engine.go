@@ -15,6 +15,7 @@ import (
 
 	"github.com/MinseongKim-dev/ms_db/execution"
 	"github.com/MinseongKim-dev/ms_db/recovery"
+	"github.com/MinseongKim-dev/ms_db/telemetry"
 	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
@@ -24,6 +25,7 @@ type DB struct {
 	wal  *recovery.WAL
 	lock *os.File // flock on dir/LOCK: one process per directory
 
+	tel         atomic.Pointer[telemetry.Bus]
 	ckptBytes   atomic.Int64 // checkpoint when the log grows past this (0: never)
 	checkpoints atomic.Uint64
 	stop, done  chan struct{}
@@ -99,7 +101,16 @@ func (d *DB) Checkpoint() error {
 		return err
 	}
 	d.checkpoints.Add(1)
+	d.tel.Load().Emit(telemetry.Checkpoint, 0, int64(d.checkpoints.Load()))
 	return nil
+}
+
+// SetTelemetry attaches an event bus to transactions, the log and
+// checkpoints.
+func (d *DB) SetTelemetry(b *telemetry.Bus) {
+	d.tel.Store(b)
+	d.DB.SetTelemetry(b)
+	d.wal.SetTelemetry(b)
 }
 
 // WALStats is what observers (Studio) show about the log.

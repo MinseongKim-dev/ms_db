@@ -159,8 +159,14 @@ func runCluster(id int, peers, httpAddr, dataDir string) error {
 		json.NewEncoder(w).Encode(resp)
 	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
-		term, leader := node.Raft().State()
-		json.NewEncoder(w).Encode(map[string]any{"id": id, "term": term, "leader": leader, "leaderHint": node.Leader()})
+		st := node.Raft().Stats()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Access-Control-Allow-Origin", "*") // Studio may poll from another origin
+		json.NewEncoder(w).Encode(map[string]any{
+			"id": id, "term": st.Term, "leader": st.Role == "leader", "leaderHint": node.Leader(),
+			"role": st.Role, "commitIndex": st.CommitIndex, "lastApplied": st.LastApplied, "logLen": st.LogLen,
+			"lastCSN": node.Local().LastCSN(), "appliedIndex": node.Local().AppliedIndex(),
+		})
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)

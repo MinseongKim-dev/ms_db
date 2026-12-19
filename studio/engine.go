@@ -1,29 +1,43 @@
-// Package studio serves the Glass-Box Studio: a browser view of the engine's
-// internals (buffer pool frames, B+Tree structure, telemetry events) driven by
-// a small built-in workload. It sits at the top of the dependency graph and
-// only observes the engine through telemetry and read-only snapshots.
+// Package studio serves the Glass-Box Studio: a browser view of a real,
+// crash-safe MS_DB (engine.Open: WAL, ARIES, MVCC/SSI, indexes) and,
+// optionally, of a Raft cluster's nodes. It sits at the top of the
+// dependency graph and only observes the engine through telemetry and
+// read-only snapshots, plus the SQL the user types.
+//
+// The B+Tree view shows the secondary index demo_k on the table demo(k, v).
+// Workload commands are SQL against that table. Because the index holds an
+// entry for every row version (MVCC), a DELETE or UPDATE adds or keeps
+// entries rather than removing them: the tree shows what the engine really
+// stores.
 package studio
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
+	"github.com/MinseongKim-dev/ms_db/engine"
+	"github.com/MinseongKim-dev/ms_db/execution"
 	"github.com/MinseongKim-dev/ms_db/storage"
 	"github.com/MinseongKim-dev/ms_db/telemetry"
+	"github.com/MinseongKim-dev/ms_db/transaction"
 )
 
-// Config sizes the demo engine. Small pools and fanouts make eviction and
-// splits frequent enough to watch.
+// Config sizes the Studio's database. Small pools and fanouts make eviction
+// and splits frequent enough to watch.
 type Config struct {
-	Dir         string // directory for the index file
+	Dir         string // database directory
+	Scratch     bool   // Dir is Studio's own: reset may wipe it
 	PoolSize    int
-	LeafMax     int
-	InternalMax int
+	LeafMax     int // index B+Tree keys per node
+	InternalMax int // kept for compatibility; the index uses LeafMax
 	BusBuffer   int
-	MaxNodes    int // cap on nodes per tree snapshot (0 = 512)
+	MaxNodes    int      // cap on nodes per tree snapshot (0 = 512)
+	Watch       []string // base URLs of cluster nodes to poll (/status)
 }
 
 // Command is one workload request from the UI.
@@ -34,44 +48,62 @@ type Command struct {
 	Count int    `json:"count,omitempty"`
 }
 
-// Result reports how many operations a command actually applied.
+// Result reports how many rows a command actually changed.
 type Result struct {
 	Applied int `json:"applied"`
 }
 
 // Stats are counters the UI shows in its ribbon.
 type Stats struct {
-	Keys     int    `json:"keys"`
+	Keys     int    `json:"keys"` // visible rows in demo
 	Ops      uint64 `json:"ops"`
 	PoolSize int    `json:"poolSize"`
 	Dropped  uint64 `json:"dropped"` // events the bus could not deliver
 }
 
-// State is everything a client needs to draw the Studio from scratch.
-type State struct {
-	Pool  []storage.FrameInfo  `json:"pool"`
-	Tree  storage.TreeSnapshot `json:"tree"`
-	Stats Stats                `json:"stats"`
+// TableInfo lists one table for the object rail.
+type TableInfo struct {
+	Name    string   `json:"name"`
+	Indexes []string `json:"indexes"`
 }
 
-// Engine owns the demo index. The B+Tree is single-threaded, so every
-// workload command and every snapshot runs under mu.
+// State is everything a client needs to draw the Studio from scratch.
+type State struct {
+	Pool    []storage.FrameInfo  `json:"pool"` // the demo_k index's buffer pool
+	Heap    []storage.FrameInfo  `json:"heap"` // the demo table's buffer pool
+	Tree    storage.TreeSnapshot `json:"tree"`
+	Stats   Stats                `json:"stats"`
+	Txn     transaction.Stats    `json:"txn"`
+	WAL     engine.WALStats      `json:"wal"`
+	Tables  []TableInfo          `json:"tables"`
+	Cluster []NodeStatus         `json:"cluster"`
+	InTxn   bool                 `json:"inTxn"` // the console session has an open transaction
+}
+
+const (
+	demoTable = "demo"
+	demoIndex = "demo_k"
+	chunk     = 50 // rows per INSERT statement (one transaction each)
+)
+
+// Engine owns the Studio's database. mu serializes workload steps, the
+// console session and reset; each step is one short transaction, so the
+// hub can snapshot between them.
 type Engine struct {
-	cfg Config
-	bus *telemetry.Bus
+	cfg   Config
+	bus   *telemetry.Bus
+	watch *watcher
 
 	mu   sync.Mutex
-	dm   *storage.DiskManager
-	bp   *storage.BufferPool
-	bt   *storage.BTree
-	path string
+	db   *engine.DB
+	sess *execution.Session
 	rng  *rand.Rand
-	keys []int64       // live keys, for random deletes
+	keys []int64       // visible keys of demo, for random deletes
 	pos  map[int64]int // key -> index in keys
 	ops  uint64
 }
 
-// NewEngine creates a fresh index in cfg.Dir with telemetry enabled.
+// NewEngine opens (or creates) the database in cfg.Dir with telemetry on.
 func NewEngine(cfg Config) (*Engine, error) {
 	if cfg.PoolSize <= 0 {
 		cfg.PoolSize = 16
@@ -79,65 +111,84 @@ func NewEngine(cfg Config) (*Engine, error) {
 	if cfg.LeafMax <= 0 {
 		cfg.LeafMax = 4
 	}
-	if cfg.InternalMax <= 0 {
-		cfg.InternalMax = 4
-	}
 	if cfg.BusBuffer <= 0 {
 		cfg.BusBuffer = 4096
 	}
 	if cfg.MaxNodes <= 0 {
 		cfg.MaxNodes = 512
 	}
-	e := &Engine{
-		cfg:  cfg,
-		bus:  telemetry.New(cfg.BusBuffer),
-		path: filepath.Join(cfg.Dir, "studio.idx"),
-		rng:  rand.New(rand.NewSource(1)),
-	}
+	e := &Engine{cfg: cfg, bus: telemetry.New(cfg.BusBuffer), rng: rand.New(rand.NewSource(1))}
 	e.bus.Enable()
 	if err := e.open(); err != nil {
 		return nil, err
 	}
+	e.watch = newWatcher(cfg.Watch)
 	return e, nil
 }
 
-// open creates a fresh index file. Callers hold mu (or own e exclusively).
+// open opens the database and makes sure the demo table and index exist.
+// Callers hold mu (or own e exclusively).
 func (e *Engine) open() error {
-	os.Remove(e.path)
-	dm, err := storage.OpenDiskManager(e.path)
+	db, err := engine.Open(e.cfg.Dir, &execution.Options{PoolSize: e.cfg.PoolSize, IndexFanout: e.cfg.LeafMax})
 	if err != nil {
 		return err
 	}
-	bp := storage.NewBufferPool(dm, e.cfg.PoolSize)
-	bt, err := storage.OpenBTree(bp, &storage.BTreeOptions{LeafMax: e.cfg.LeafMax, InternalMax: e.cfg.InternalMax})
+	fail := func(err error) error { db.Close(); return err }
+	if err := db.EnsureTable("CREATE TABLE " + demoTable + " (k INT, v INT)"); err != nil {
+		return fail(err)
+	}
+	if _, ok := db.Catalog().Index(demoIndex); !ok {
+		if _, err := db.Exec("CREATE INDEX " + demoIndex + " ON " + demoTable + " (k)"); err != nil {
+			return fail(err)
+		}
+	}
+	ix, _ := db.Catalog().Index(demoIndex)
+	// Attached before any concurrent use; buffer events then refer to the
+	// index's pages, which are the pages the tree view draws.
+	ix.Pool().SetTelemetry(e.bus)
+	ix.Tree().SetTelemetry(e.bus)
+	db.SetTelemetry(e.bus)
+	e.db, e.sess = db, db.Session()
+	return e.reloadKeys()
+}
+
+// reloadKeys reads demo's visible keys. Callers hold mu.
+func (e *Engine) reloadKeys() error {
+	res, err := e.db.Query("SELECT k FROM " + demoTable)
 	if err != nil {
-		dm.Close()
 		return err
 	}
-	bp.SetTelemetry(e.bus)
-	bt.SetTelemetry(e.bus)
-	e.dm, e.bp, e.bt = dm, bp, bt
-	e.keys, e.pos = nil, map[int64]int{}
+	e.keys, e.pos = e.keys[:0], map[int64]int{}
+	for _, r := range res.Rows {
+		if k := r[0]; !k.IsNull() {
+			if _, dup := e.pos[k.Int()]; !dup {
+				e.pos[k.Int()] = len(e.keys)
+				e.keys = append(e.keys, k.Int())
+			}
+		}
+	}
 	return nil
 }
 
 // Bus returns the engine's telemetry bus.
 func (e *Engine) Bus() *telemetry.Bus { return e.bus }
 
-// Close releases the index file.
+// DB exposes the database (tests).
+func (e *Engine) DB() *engine.DB { return e.db }
+
+// Close closes the database and stops polling the cluster.
 func (e *Engine) Close() {
+	e.watch.stop()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.dm != nil {
-		e.dm.Close()
-		e.dm = nil
+	if e.db != nil {
+		e.db.Close()
+		e.db = nil
 	}
 }
 
-// Apply runs one workload command. The engine lock is taken per operation,
-// not per command, so the hub can snapshot between operations: a long
-// command shows up in the Studio as it runs instead of all at once, and a
-// snapshot never holds the engine up for more than one operation.
+// Apply runs one workload command as SQL on demo, one short transaction
+// per step, taking the engine lock per step.
 func (e *Engine) Apply(c Command) (Result, error) {
 	var r Result
 	switch c.Op {
@@ -145,49 +196,66 @@ func (e *Engine) Apply(c Command) (Result, error) {
 		if c.To < c.From || c.To-c.From >= 1_000_000 {
 			return r, fmt.Errorf("bad range %d..%d", c.From, c.To)
 		}
-		for k := c.From; k <= c.To; k++ {
-			ok, err := e.locked(func() (bool, error) { return e.insert(k) })
+		for lo := c.From; lo <= c.To; lo += chunk {
+			hi := min(lo+chunk-1, c.To)
+			n, err := e.locked(func() (int, error) {
+				var ks []int64
+				for k := lo; k <= hi; k++ {
+					if _, ok := e.pos[k]; !ok {
+						ks = append(ks, k)
+					}
+				}
+				return len(ks), e.insert(ks)
+			})
+			r.Applied += n
 			if err != nil {
 				return r, err
 			}
-			if ok {
-				r.Applied++
-			}
 		}
 	case "insert_random":
-		for i := 0; i < c.Count; i++ {
-			for {
-				ok, err := e.locked(func() (bool, error) { return e.insert(e.rng.Int63n(1_000_000)) })
-				if err != nil {
-					return r, err
+		for left := c.Count; left > 0; {
+			n, err := e.locked(func() (int, error) {
+				seen := map[int64]bool{}
+				var ks []int64
+				for len(ks) < min(left, chunk) {
+					k := e.rng.Int63n(1_000_000)
+					if _, ok := e.pos[k]; !ok && !seen[k] {
+						seen[k] = true
+						ks = append(ks, k)
+					}
 				}
-				if ok {
-					r.Applied++
-					break
-				}
+				return len(ks), e.insert(ks)
+			})
+			r.Applied += n
+			left -= n
+			if err != nil {
+				return r, err
 			}
 		}
 	case "delete_random":
 		for i := 0; i < c.Count; i++ {
-			ok, err := e.locked(func() (bool, error) {
+			n, err := e.locked(func() (int, error) {
 				if len(e.keys) == 0 {
-					return false, nil
+					return 0, nil
 				}
-				return true, e.remove(e.keys[e.rng.Intn(len(e.keys))])
+				k := e.keys[e.rng.Intn(len(e.keys))]
+				if _, err := e.db.Exec(fmt.Sprintf("DELETE FROM %s WHERE k = %d", demoTable, k)); err != nil {
+					return 0, err
+				}
+				e.forget(k)
+				e.ops++
+				return 1, nil
 			})
 			if err != nil {
 				return r, err
 			}
-			if !ok {
+			if n == 0 {
 				break
 			}
 			r.Applied++
 		}
 	case "reset":
-		_, err := e.locked(func() (bool, error) {
-			e.dm.Close()
-			return true, e.open()
-		})
+		_, err := e.locked(func() (int, error) { return 0, e.reset() })
 		if err != nil {
 			return r, err
 		}
@@ -197,58 +265,172 @@ func (e *Engine) Apply(c Command) (Result, error) {
 	return r, nil
 }
 
-// locked runs one operation under the engine lock.
-func (e *Engine) locked(op func() (bool, error)) (bool, error) {
+func (e *Engine) locked(op func() (int, error)) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.db == nil {
+		return 0, errors.New("studio: closed")
+	}
 	return op()
 }
 
-// insert adds k unless it already exists. Callers hold mu.
-func (e *Engine) insert(k int64) (bool, error) {
-	if _, ok := e.pos[k]; ok {
-		return false, nil
+// insert adds rows (k, k % 1000) for ks in one statement. Callers hold mu.
+func (e *Engine) insert(ks []int64) error {
+	if len(ks) == 0 {
+		return nil
 	}
-	rid := storage.RID{Page: storage.PageID(uint64(k) % 4096), Slot: storage.SlotID(uint64(k) % 64)}
-	if err := e.bt.Insert(k, rid); err != nil {
-		return false, err
+	vals := make([]string, len(ks))
+	for i, k := range ks {
+		vals[i] = fmt.Sprintf("(%d, %d)", k, k%1000)
 	}
-	e.pos[k] = len(e.keys)
-	e.keys = append(e.keys, k)
-	e.ops++
-	return true, nil
-}
-
-// remove deletes k (which must exist). Callers hold mu.
-func (e *Engine) remove(k int64) error {
-	if err := e.bt.Delete(k); err != nil {
+	if _, err := e.db.Exec("INSERT INTO " + demoTable + " VALUES " + strings.Join(vals, ", ")); err != nil {
 		return err
 	}
-	i := e.pos[k]
+	for _, k := range ks {
+		e.pos[k] = len(e.keys)
+		e.keys = append(e.keys, k)
+	}
+	e.ops += uint64(len(ks))
+	return nil
+}
+
+func (e *Engine) forget(k int64) {
+	i, ok := e.pos[k]
+	if !ok {
+		return
+	}
 	last := e.keys[len(e.keys)-1]
 	e.keys[i], e.pos[last] = last, i
 	e.keys = e.keys[:len(e.keys)-1]
 	delete(e.pos, k)
-	e.ops++
-	return nil
 }
 
-// State returns a consistent snapshot of the pool, tree and counters.
+// reset wipes Studio's scratch database and starts over. Callers hold mu.
+func (e *Engine) reset() error {
+	if !e.cfg.Scratch {
+		return errors.New("studio: reset only wipes Studio's own scratch database (started without --data)")
+	}
+	if err := e.db.Close(); err != nil {
+		return err
+	}
+	e.db = nil
+	entries, err := os.ReadDir(e.cfg.Dir)
+	if err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		if err := os.RemoveAll(filepath.Join(e.cfg.Dir, ent.Name())); err != nil {
+			return err
+		}
+	}
+	e.ops = 0
+	return e.open()
+}
+
+// SQLResult is the console's answer to one statement.
+type SQLResult struct {
+	Columns      []string   `json:"columns,omitempty"`
+	Rows         [][]string `json:"rows,omitempty"`
+	RowsAffected int        `json:"rowsAffected"`
+	CommitCSN    uint64     `json:"commitCSN,omitempty"`
+	Plan         string     `json:"plan,omitempty"` // access path of a single-table SELECT
+	Error        string     `json:"error,omitempty"`
+	InTxn        bool       `json:"inTxn"`
+}
+
+// maxRows caps how many rows the console returns.
+const maxRows = 200
+
+// SQL runs one statement in the console's session (BEGIN/COMMIT/ROLLBACK
+// span calls), then resynchronizes the workload's view of demo.
+func (e *Engine) SQL(q string) SQLResult {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out SQLResult
+	if e.db == nil {
+		out.Error = "studio: closed"
+		return out
+	}
+	if plan, err := e.db.AccessPath(q); err == nil {
+		out.Plan = plan
+	}
+	res, err := e.sess.Exec(q)
+	out.InTxn = e.sess.InTxn()
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	out.Columns, out.RowsAffected, out.CommitCSN = res.Columns, res.RowsAffected, uint64(res.CommitCSN)
+	for i, row := range res.Rows {
+		if i == maxRows {
+			break
+		}
+		cells := make([]string, len(row))
+		for j, v := range row {
+			cells[j] = v.String()
+		}
+		out.Rows = append(out.Rows, cells)
+	}
+	if res.RowsAffected > 0 || len(res.Columns) == 0 {
+		e.ops += uint64(res.RowsAffected)
+		if err := e.reloadKeys(); err != nil {
+			out.Error = err.Error()
+		}
+	}
+	return out
+}
+
+// Checkpoint runs a checkpoint now.
+func (e *Engine) Checkpoint() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.db == nil {
+		return errors.New("studio: closed")
+	}
+	return e.db.Checkpoint()
+}
+
+// State returns a snapshot of the index tree, the pools and the counters.
 func (e *Engine) State() (State, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	tree, err := e.bt.Snapshot(e.cfg.MaxNodes)
+	if e.db == nil {
+		return State{}, errors.New("studio: closed")
+	}
+	ix, ok := e.db.Catalog().Index(demoIndex)
+	if !ok {
+		return State{}, errors.New("studio: demo index missing")
+	}
+	tree, err := ix.Snapshot(e.cfg.MaxNodes)
 	if err != nil {
 		return State{}, err
 	}
-	return State{
-		Pool: e.bp.Snapshot(),
+	st := State{
+		Pool: ix.Pool().Snapshot(),
 		Tree: tree,
 		Stats: Stats{
 			Keys:     len(e.keys),
 			Ops:      e.ops,
-			PoolSize: e.bp.Size(),
+			PoolSize: ix.Pool().Size(),
 			Dropped:  e.bus.Dropped(),
 		},
-	}, nil
+		Txn:     e.db.TxnStats(),
+		WAL:     e.db.WAL(),
+		Cluster: e.watch.snapshot(),
+		InTxn:   e.sess.InTxn(),
+	}
+	if ti, err := e.db.Catalog().Table(demoTable); err == nil {
+		st.Heap = ti.Pool().Snapshot()
+	}
+	byTable := map[string][]string{}
+	for _, ix := range e.db.Catalog().Indexes() {
+		byTable[ix.Table] = append(byTable[ix.Table], ix.Name)
+	}
+	for _, name := range e.db.Catalog().Tables() {
+		st.Tables = append(st.Tables, TableInfo{Name: name, Indexes: append([]string{}, byTable[name]...)})
+	}
+	if st.Cluster == nil {
+		st.Cluster = []NodeStatus{}
+	}
+	return st, nil
 }

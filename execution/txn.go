@@ -331,6 +331,9 @@ type Session struct {
 func (db *DB) Session() *Session { return &Session{db: db} }
 
 // Exec runs one statement, handling BEGIN, COMMIT and ROLLBACK itself.
+// InTxn reports whether the session has an open transaction.
+func (s *Session) InTxn() bool { return s.tx != nil }
+
 func (s *Session) Exec(query string) (*Result, error) {
 	st, err := sql.Parse(query)
 	if err != nil {

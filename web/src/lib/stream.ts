@@ -67,7 +67,7 @@ export function useStudio() {
       const buffer = new Map<number, EventKind>()
       for (const e of f.events) {
         if (STRUCTURAL.includes(e.kind)) structural.set(e.page, f.frame)
-        else buffer.set(e.page, e.kind)
+        else if (e.kind.startsWith('Buffer')) buffer.set(e.page, e.kind)
       }
       for (const [page, n] of structural) if (f.frame - n > 30) structural.delete(page)
       return { structural, buffer }

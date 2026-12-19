@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,7 +19,7 @@ import (
 
 func newTestEngine(t *testing.T) *Engine {
 	t.Helper()
-	e, err := NewEngine(Config{Dir: t.TempDir(), PoolSize: 8, LeafMax: 4, InternalMax: 4, BusBuffer: 1 << 14})
+	e, err := NewEngine(Config{Dir: t.TempDir(), Scratch: true, PoolSize: 8, LeafMax: 4, InternalMax: 4, BusBuffer: 1 << 14})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,8 +72,13 @@ func TestEngineWorkload(t *testing.T) {
 	}
 	mustApply(t, e, Command{Op: "insert_random", Count: 30})
 	s, _ = e.State()
-	if len(leafKeys(s)) != 180 || s.Stats.Keys != 180 {
-		t.Fatalf("after deletes/inserts: %d keys in tree, stats %d", len(leafKeys(s)), s.Stats.Keys)
+	// MVCC: a DELETE stamps the version, it does not remove it, so the
+	// index keeps all 240 versions while 180 rows are visible.
+	if len(leafKeys(s)) != 240 || s.Stats.Keys != 180 {
+		t.Fatalf("after deletes/inserts: %d entries in tree, stats %d", len(leafKeys(s)), s.Stats.Keys)
+	}
+	if s.Txn.Committed == 0 || s.WAL.Flushes == 0 || len(s.Heap) != 8 {
+		t.Fatalf("txn %+v wal %+v heap frames %d", s.Txn, s.WAL, len(s.Heap))
 	}
 
 	mustApply(t, e, Command{Op: "reset"})
@@ -180,6 +186,18 @@ func TestHTTPAPI(t *testing.T) {
 	}
 	bad.Body.Close()
 
+	// SQL console.
+	resp, err = http.Post(srv.URL+"/api/sql", "application/json", bytes.NewBufferString(`{"sql":"SELECT COUNT(*) FROM demo WHERE k >= 10"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sr SQLResult
+	json.NewDecoder(resp.Body).Decode(&sr)
+	resp.Body.Close()
+	if sr.Error != "" || len(sr.Rows) != 1 || sr.Rows[0][0] != "41" || !strings.HasPrefix(sr.Plan, "index demo_k") {
+		t.Fatalf("sql: %+v", sr)
+	}
+
 	// Snapshot.
 	resp, err = http.Get(srv.URL + "/api/snapshot")
 	if err != nil {
@@ -240,7 +258,7 @@ func TestHTTPAPI(t *testing.T) {
 // BenchmarkState measures how long one hub snapshot holds the engine lock,
 // i.e. the most a single frame can delay a workload operation.
 func BenchmarkState(b *testing.B) {
-	e, err := NewEngine(Config{Dir: b.TempDir(), PoolSize: 16, LeafMax: 4, InternalMax: 4})
+	e, err := NewEngine(Config{Dir: b.TempDir(), Scratch: true, PoolSize: 16, LeafMax: 4, InternalMax: 4})
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -253,5 +271,100 @@ func BenchmarkState(b *testing.B) {
 		if _, err := e.State(); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// TestSQLConsole: the console runs real SQL in one session, so BEGIN ...
+// COMMIT spans requests; it reports the access path the planner picked;
+// and changes made through it are reflected in the workload's view.
+func TestSQLConsole(t *testing.T) {
+	e := newTestEngine(t)
+	mustApply(t, e, Command{Op: "insert_range", From: 1, To: 20})
+	if r := e.SQL("SELECT v FROM demo WHERE k = 5"); r.Error != "" || r.Plan != "index demo_k [5, 5]" || len(r.Rows) != 1 || r.Rows[0][0] != "5" {
+		t.Fatalf("indexed select: %+v", r)
+	}
+	if r := e.SQL("SELECT COUNT(*) FROM demo WHERE v + 0 > 10"); r.Plan != "seq" || r.Rows[0][0] != "10" {
+		t.Fatalf("seq select: %+v", r)
+	}
+	if r := e.SQL("BEGIN"); r.Error != "" || !r.InTxn {
+		t.Fatalf("BEGIN: %+v", r)
+	}
+	e.SQL("DELETE FROM demo WHERE k <= 5")
+	if s, _ := e.State(); !s.InTxn || s.Txn.Active != 1 {
+		t.Fatalf("open transaction not shown: inTxn %v txn %+v", s.InTxn, s.Txn)
+	}
+	if r := e.SQL("COMMIT"); r.Error != "" || r.InTxn || r.CommitCSN == 0 {
+		t.Fatalf("COMMIT: %+v", r)
+	}
+	if s, _ := e.State(); s.Stats.Keys != 15 || s.Txn.Active != 0 {
+		t.Fatalf("after console delete: %d keys, txn %+v", s.Stats.Keys, s.Txn)
+	}
+	if r := e.SQL("SELEC nonsense"); r.Error == "" {
+		t.Fatal("syntax error not reported")
+	}
+	if r := e.SQL("CREATE TABLE t2 (a INT)"); r.Error != "" {
+		t.Fatal(r.Error)
+	}
+	s, _ := e.State()
+	names := []string{}
+	for _, tb := range s.Tables {
+		names = append(names, tb.Name+fmt.Sprint(tb.Indexes))
+	}
+	if got := strings.Join(names, ","); got != "demo[demo_k],t2[]" {
+		t.Fatalf("tables %s", got)
+	}
+	before := e.DB().WAL().Checkpoints
+	if err := e.Checkpoint(); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := e.State(); s.WAL.Checkpoints != before+1 || s.WAL.Bytes != 0 {
+		t.Fatalf("checkpoint: %+v", s.WAL)
+	}
+}
+
+// TestResetOnlyWipesScratch: a Studio opened on a user's database must not
+// delete it.
+func TestResetOnlyWipesScratch(t *testing.T) {
+	e, err := NewEngine(Config{Dir: t.TempDir(), PoolSize: 8, LeafMax: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	mustApply(t, e, Command{Op: "insert_range", From: 1, To: 5})
+	if _, err := e.Apply(Command{Op: "reset"}); err == nil {
+		t.Fatal("reset wiped a non-scratch database")
+	}
+	if s, _ := e.State(); s.Stats.Keys != 5 {
+		t.Fatalf("keys %d after refused reset", s.Stats.Keys)
+	}
+}
+
+// TestClusterWatch: nodes are polled through their /status; one that does
+// not answer is shown as down instead of breaking the Studio.
+func TestClusterWatch(t *testing.T) {
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"id": 0, "term": 3, "role": "leader", "commitIndex": 7, "logLen": 7, "lastCSN": 4})
+	}))
+	defer node.Close()
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close()
+	e, err := NewEngine(Config{Dir: t.TempDir(), Scratch: true, PoolSize: 8, LeafMax: 4, Watch: []string{node.URL, dead.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s, err := e.State()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(s.Cluster) == 2 && s.Cluster[0].Up && s.Cluster[0].Term == 3 && s.Cluster[0].Role == "leader" && !s.Cluster[1].Up {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cluster view %+v", s.Cluster)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
