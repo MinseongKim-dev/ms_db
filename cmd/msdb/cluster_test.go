@@ -149,4 +149,40 @@ func TestClusterOfProcesses(t *testing.T) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
+	// A client batch with an ID, sent twice as a client would after a lost
+	// reply: applied once, the second answer comes from the record.
+	txn := func(body string) txnResponse {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			for i := 0; i < n; i++ {
+				resp, err := client.Post("http://"+httpA[i]+"/txn", "application/json", bytes.NewBufferString(body))
+				if err != nil {
+					continue
+				}
+				var r txnResponse
+				json.NewDecoder(resp.Body).Decode(&r)
+				resp.Body.Close()
+				switch resp.StatusCode {
+				case http.StatusOK:
+					return r
+				case http.StatusUnprocessableEntity, http.StatusConflict:
+					t.Fatalf("%s: %d %s", body, resp.StatusCode, r.Error)
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("%s: no leader ran it", body)
+		return txnResponse{}
+	}
+	body := `{"client":"proc-test","seq":1,"stmts":["INSERT INTO kv VALUES (7, 70)","UPDATE kv SET v = v + 1 WHERE k = 1"]}`
+	if r := txn(body); r.Duplicate || len(r.Results) != 2 || r.Results[1].RowsAffected != 1 {
+		t.Fatalf("first /txn: %+v", r)
+	}
+	if r := txn(body); !r.Duplicate {
+		t.Fatalf("resent /txn ran again: %+v", r)
+	}
+	if r := exec("SELECT COUNT(*), SUM(v) FROM kv", alive); len(r.Rows) != 1 || r.Rows[0][0]+" "+r.Rows[0][1] != "7 281" {
+		t.Fatalf("after /txn: %+v", r.Rows)
+	}
 }

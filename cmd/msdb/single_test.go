@@ -82,6 +82,24 @@ func TestSingleNodeSurvivesKill(t *testing.T) {
 		t.Fatalf("after kill+restart rows = %q, want 1,10 2,99", got)
 	}
 
+	// /txn is all or nothing.
+	p = start()
+	post("SELECT COUNT(*) FROM kv") // waits until the server is up
+	resp, err := client.Post("http://"+addr+"/txn", "application/json",
+		bytes.NewBufferString(`{"stmts":["INSERT INTO kv VALUES (5, 50)","INSERT INTO nope VALUES (1)"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("failing batch answered %d", resp.StatusCode)
+	}
+	if code, r := post("SELECT COUNT(*) FROM kv"); code != http.StatusOK || r.Rows[0][0] != "2" {
+		t.Fatalf("failed batch left rows behind: %+v", r.Rows)
+	}
+	p.Process.Kill()
+	p.Wait()
+
 	cmd := exec.Command(bin, "--data", data, "--http", freeAddr(t), "--repl")
 	cmd.Stdin = strings.NewReader("BEGIN\nINSERT INTO kv VALUES (4, 40)\nROLLBACK\nSELECT COUNT(*) FROM kv;\n")
 	out, err := cmd.Output()

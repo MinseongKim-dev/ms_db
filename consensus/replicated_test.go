@@ -219,3 +219,99 @@ func TestReplicatedRestartKeepsLocalState(t *testing.T) {
 		t.Fatal("no apply index recorded")
 	}
 }
+
+// batch sends a client request to whichever node leads, retrying through
+// elections and timeouts with the same (client, seq): safe only because
+// the state machine deduplicates.
+func (c *sqlCluster) batch(client string, seq uint64, stmts ...string) (*Reply, error) {
+	c.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, r := range c.nodes {
+			if r == nil || !r.IsLeader() {
+				continue
+			}
+			rep, err := r.ExecBatch(client, seq, stmts)
+			if errors.Is(err, ErrNotLeader) || errors.Is(err, ErrLostLeadership) || errors.Is(err, ErrTimeout) {
+				continue
+			}
+			return rep, err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	c.t.Fatalf("%v: no leader committed it", stmts)
+	return nil, nil
+}
+
+// TestExactlyOnceAndBatches: a retried request is answered from the
+// recorded outcome instead of running twice, also when both copies of it
+// reach the log and after every node restarts; an older sequence number is
+// refused; a batch is one transaction (a failing statement undoes the
+// whole batch, which then may be retried).
+func TestExactlyOnceAndBatches(t *testing.T) {
+	c := newSQLCluster(t, 3)
+	c.exec("CREATE TABLE kv (k INT, v INT)")
+
+	first, err := c.batch("c1", 1, "INSERT INTO kv VALUES (1, 10)")
+	if err != nil || first.Duplicate || first.Results[0].RowsAffected != 1 {
+		t.Fatalf("first send: %+v %v", first, err)
+	}
+	again, err := c.batch("c1", 1, "INSERT INTO kv VALUES (1, 10)")
+	if err != nil || !again.Duplicate || again.Results[0].RowsAffected != 1 ||
+		again.Results[0].CommitCSN != first.Results[0].CommitCSN {
+		t.Fatalf("retry: %+v %v (first %+v)", again, err, first.Results[0])
+	}
+	if rep, err := c.batch("c1", 2, "UPDATE kv SET v = v + 1 WHERE k = 1", "INSERT INTO kv VALUES (2, 20)"); err != nil || len(rep.Results) != 2 {
+		t.Fatalf("batch: %+v %v", rep, err)
+	}
+	if _, err := c.batch("c1", 1, "INSERT INTO kv VALUES (1, 10)"); !errors.Is(err, ErrStaleRequest) {
+		t.Fatalf("stale seq: %v", err)
+	}
+
+	// Two copies of the same request in flight at once: both entries
+	// commit in the log, only one runs.
+	var dup [2]*Reply
+	done := make(chan int, 2)
+	for i := 0; i < 2; i++ {
+		go func(i int) {
+			dup[i], _ = c.batch("c1", 3, "INSERT INTO kv VALUES (3, 30)")
+			done <- i
+		}(i)
+	}
+	<-done
+	<-done
+	if dup[0] == nil || dup[1] == nil || dup[0].Duplicate == dup[1].Duplicate {
+		t.Fatalf("concurrent copies: %+v %+v (want exactly one duplicate)", dup[0], dup[1])
+	}
+	c.waitConverged("3 61")
+
+	// The dedup record is data: it survives restarting every node.
+	for i := range c.nodes {
+		c.crash(i)
+	}
+	for i := range c.nodes {
+		c.start(i)
+	}
+	if rep, err := c.batch("c1", 3, "INSERT INTO kv VALUES (3, 30)"); err != nil || !rep.Duplicate {
+		t.Fatalf("retry after full restart: %+v %v", rep, err)
+	}
+
+	// A batch is all or nothing, and a failed one is not recorded.
+	if _, err := c.batch("c1", 4, "INSERT INTO kv VALUES (4, 40)", "INSERT INTO nope VALUES (1)"); err == nil {
+		t.Fatal("batch with a bad statement succeeded")
+	}
+	c.waitConverged("3 61")
+	if rep, err := c.batch("c1", 4, "INSERT INTO kv VALUES (4, 40)"); err != nil || rep.Duplicate {
+		t.Fatalf("retry of a failed batch: %+v %v", rep, err)
+	}
+	c.waitConverged("4 101")
+	csn := c.nodes[0].Local().LastCSN()
+	for i := range c.nodes {
+		if got := c.nodes[i].Local().LastCSN(); got != csn {
+			t.Fatalf("node %d at CSN %d, node 0 at %d", i, got, csn)
+		}
+	}
+	if _, err := c.batch("c1", 5, "BEGIN", "INSERT INTO kv VALUES (5, 5)"); err == nil {
+		t.Fatal("BEGIN inside a request accepted")
+	}
+}

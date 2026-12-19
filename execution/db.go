@@ -217,6 +217,25 @@ func (db *DB) createTable(s *sql.CreateTable) (*Result, error) {
 	return &Result{}, nil
 }
 
+// EnsureTable runs a CREATE TABLE statement unless that table exists. It
+// runs outside any transaction and allocates no CSN, so replicas that each
+// run it once at startup stay aligned.
+func (db *DB) EnsureTable(createStmt string) error {
+	st, err := sql.Parse(createStmt)
+	if err != nil {
+		return err
+	}
+	ct, ok := st.(*sql.CreateTable)
+	if !ok {
+		return fmt.Errorf("execution: EnsureTable needs CREATE TABLE, got %T", st)
+	}
+	if _, err := db.cat.Table(ct.Name); err == nil {
+		return nil
+	}
+	_, err = db.createTable(ct)
+	return err
+}
+
 func (db *DB) createIndex(s *sql.CreateIndex) (*Result, error) {
 	if _, err := db.cat.CreateIndex(s.Name, s.Table, s.Column); err != nil {
 		return nil, err

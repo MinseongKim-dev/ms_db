@@ -67,6 +67,36 @@ func runSingle(httpAddr, dataDir string, repl bool) error {
 		w.WriteHeader(status)
 		json.NewEncoder(w).Encode(resp)
 	})
+	// POST /txn {"stmts": [...]}: one transaction, all or nothing.
+	mux.HandleFunc("/txn", func(w http.ResponseWriter, r *http.Request) {
+		var req txnRequest
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST a JSON request", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp := txnResponse{Leader: -1}
+		results, err := runBatch(db.DB, req.Stmts)
+		status := http.StatusOK
+		switch {
+		case errors.Is(err, transaction.ErrSerialization):
+			status, resp.Error = http.StatusConflict, err.Error()
+		case err != nil:
+			status, resp.Error = http.StatusUnprocessableEntity, err.Error()
+		default:
+			for _, res := range results {
+				var one sqlResponse
+				fillResult(&one, res)
+				resp.Results = append(resp.Results, one)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(resp)
+	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
 			"lastCSN": db.LastCSN(), "activeTxns": db.ActiveTxns(), "pinnedPages": db.PinnedPages(),
@@ -97,6 +127,39 @@ func runSingle(httpAddr, dataDir string, repl bool) error {
 		return nil
 	}
 	return err
+}
+
+// runBatch runs stmts in one transaction, retrying the whole batch on a
+// serialization failure (it was rolled back entirely, so this is safe).
+func runBatch(db *execution.DB, stmts []string) ([]*execution.Result, error) {
+	if len(stmts) == 0 {
+		return nil, errors.New("empty transaction")
+	}
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		tx := db.Begin()
+		var out []*execution.Result
+		for _, q := range stmts {
+			var res *execution.Result
+			if res, err = tx.Exec(q); err != nil {
+				break
+			}
+			out = append(out, res)
+		}
+		if err == nil {
+			if err = tx.Commit(); err == nil {
+				for _, res := range out {
+					res.CommitCSN = tx.CSN()
+				}
+				return out, nil
+			}
+		}
+		tx.Rollback()
+		if !errors.Is(err, transaction.ErrSerialization) {
+			return nil, err
+		}
+	}
+	return nil, err
 }
 
 // runREPL reads one statement per line (a trailing ';' is optional).

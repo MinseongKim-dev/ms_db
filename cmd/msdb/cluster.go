@@ -27,6 +27,39 @@ type sqlResponse struct {
 	Leader       int        `json:"leader"` // hint on 421 (-1: unknown)
 }
 
+// txnRequest is the JSON body of POST /txn.
+type txnRequest struct {
+	Client string   `json:"client,omitempty"`
+	Seq    uint64   `json:"seq,omitempty"`
+	Stmts  []string `json:"stmts"`
+}
+
+// txnResponse is the JSON reply of POST /txn.
+type txnResponse struct {
+	Results   []sqlResponse `json:"results,omitempty"`
+	Duplicate bool          `json:"duplicate,omitempty"` // answered from the recorded outcome
+	Error     string        `json:"error,omitempty"`
+	Leader    int           `json:"leader"`
+}
+
+// clusterStatus maps a replicated request's error to an HTTP status:
+// 421 not the leader (retry elsewhere), 503 fate unknown or lost (retry,
+// safely with a client ID), 409 stale sequence number, 422 the statement
+// itself failed.
+func clusterStatus(err error) int {
+	switch {
+	case err == nil:
+		return http.StatusOK
+	case errors.Is(err, consensus.ErrNotLeader):
+		return http.StatusMisdirectedRequest
+	case errors.Is(err, consensus.ErrLostLeadership), errors.Is(err, consensus.ErrTimeout):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, consensus.ErrStaleRequest):
+		return http.StatusConflict
+	}
+	return http.StatusUnprocessableEntity
+}
+
 // runCluster runs one node of a Raft-replicated SQL cluster:
 //
 //	msdb --cluster-id 0 --cluster 127.0.0.1:7001,127.0.0.1:7002,127.0.0.1:7003 \
@@ -67,15 +100,10 @@ func runCluster(id int, peers, httpAddr, dataDir string) error {
 		}
 		resp := sqlResponse{Leader: node.Leader()}
 		res, err := node.Exec(string(body))
-		status := http.StatusOK
-		switch {
-		case errors.Is(err, consensus.ErrNotLeader):
-			status, resp.Error = http.StatusMisdirectedRequest, err.Error()
-		case errors.Is(err, consensus.ErrLostLeadership), errors.Is(err, consensus.ErrTimeout):
-			status, resp.Error = http.StatusServiceUnavailable, err.Error()
-		case err != nil:
-			status, resp.Error = http.StatusUnprocessableEntity, err.Error()
-		default:
+		status := clusterStatus(err)
+		if err != nil {
+			resp.Error = err.Error()
+		} else {
 			fillResult(&resp, res)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -98,6 +126,36 @@ func runCluster(id int, peers, httpAddr, dataDir string) error {
 		} else {
 			fillResult(&resp, res)
 		}
+		json.NewEncoder(w).Encode(resp)
+	})
+	// POST /txn {"client": "c1", "seq": 7, "stmts": [...]}: the statements
+	// run as one transaction. With a client ID, resending the same seq after
+	// a timeout or a 421/503 never applies the request twice.
+	mux.HandleFunc("/txn", func(w http.ResponseWriter, r *http.Request) {
+		var req txnRequest
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST a JSON request", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		resp := txnResponse{Leader: node.Leader()}
+		rep, err := node.ExecBatch(req.Client, req.Seq, req.Stmts)
+		status := clusterStatus(err)
+		if err != nil {
+			resp.Error = err.Error()
+		} else {
+			resp.Duplicate = rep.Duplicate
+			for _, res := range rep.Results {
+				var one sqlResponse
+				fillResult(&one, res)
+				resp.Results = append(resp.Results, one)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
 		json.NewEncoder(w).Encode(resp)
 	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {

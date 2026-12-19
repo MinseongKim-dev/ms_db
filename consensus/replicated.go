@@ -1,11 +1,14 @@
 package consensus
 
 import (
-	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"math/rand"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,8 +28,40 @@ var (
 	// was committed at its index, so it did not run. Safe to retry.
 	ErrLostLeadership = errors.New("consensus: leadership lost before the statement committed")
 	// ErrTimeout: the statement's fate is unknown (it may still commit).
+	// Retrying is safe only with a client ID and the same sequence number.
 	ErrTimeout = errors.New("consensus: timed out waiting for commit")
+	// ErrStaleRequest: the client already had a later request applied.
+	ErrStaleRequest = errors.New("consensus: request is older than the client's last applied one")
 )
+
+// Request is one replicated command: its statements run, in order, in one
+// transaction on every node (all or nothing).
+//
+// Client and Seq give exactly-once execution across retries (Raft paper,
+// section 8): a client numbers its requests 1, 2, 3, ...; each node keeps,
+// per client, the last Seq it applied and a summary of its result in the
+// table _clients, updated in the same transaction as the request's writes.
+// A retry of an applied request (after a timeout or a leader change) is
+// then answered from that summary instead of running again, on every node
+// alike, and the record survives restarts and checkpoints with the data.
+type Request struct {
+	ID     string   `json:"id"` // set by the proposing node to match its waiter
+	Client string   `json:"client,omitempty"`
+	Seq    uint64   `json:"seq,omitempty"`
+	Stmts  []string `json:"stmts"`
+}
+
+// Reply is the outcome of a Request. For a Duplicate, Results hold only the
+// recorded RowsAffected and CommitCSN of each statement (SELECT rows are not
+// recorded).
+type Reply struct {
+	Results   []*execution.Result
+	Duplicate bool
+}
+
+var clientRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+const clientsTable = "_clients"
 
 // Replicated is a SQL database replicated with Raft: every statement,
 // reads included, goes through the log and is executed by every node in log
@@ -69,7 +104,7 @@ type waiter struct {
 
 type result struct {
 	reqID string
-	res   *execution.Result
+	reply *Reply
 	err   error
 }
 
@@ -81,6 +116,12 @@ func NewReplicated(id, n int, tr Transport, p Persister, dataDir string) (*Repli
 		return nil, err
 	}
 	ch := make(chan ApplyMsg, 64)
+	// Created once, before anything is applied, outside the log and
+	// without a CSN, so every node has it and CSNs stay aligned.
+	if err := edb.EnsureTable("CREATE TABLE " + clientsTable + " (client VARCHAR, seq INT, result VARCHAR)"); err != nil {
+		edb.Close()
+		return nil, err
+	}
 	r := &Replicated{edb: edb, db: edb.DB, id: id, nonce: rand.Uint64(), waiters: map[int][]waiter{},
 		stop: make(chan struct{}), done: make(chan struct{})}
 	r.rf = Make(id, n, tr, p, ch)
@@ -102,11 +143,31 @@ func (r *Replicated) IsLeader() bool { _, ok := r.rf.State(); return ok }
 // hint for redirecting clients after ErrNotLeader.
 func (r *Replicated) Leader() int { return r.rf.Leader() }
 
-// Exec proposes a statement and waits until it is committed and executed
-// here, returning this node's result (identical on every node).
+// Exec proposes one statement without a client ID and waits until it is
+// committed and executed here, returning this node's result (identical on
+// every node). After ErrTimeout its fate is unknown; use ExecBatch with a
+// client ID to retry safely.
 func (r *Replicated) Exec(sql string) (*execution.Result, error) {
-	reqID := fmt.Sprintf("%d-%x-%d", r.id, r.nonce, r.seq.Add(1))
-	cmd := append([]byte(reqID+"\n"), sql...)
+	rep, err := r.ExecBatch("", 0, []string{sql})
+	if err != nil {
+		return nil, err
+	}
+	return rep.Results[0], nil
+}
+
+// ExecBatch proposes stmts as one transaction. With a client ID, seq must
+// grow by one per new request; resending the same (client, seq) after an
+// error never applies it twice.
+func (r *Replicated) ExecBatch(client string, seq uint64, stmts []string) (*Reply, error) {
+	req := Request{Client: client, Seq: seq, Stmts: stmts}
+	if err := req.validate(); err != nil {
+		return nil, err
+	}
+	req.ID = fmt.Sprintf("%d-%x-%d", r.id, r.nonce, r.seq.Add(1))
+	cmd, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
 	ch := make(chan result, 1)
 	// Hold mu across Start and registration: the apply loop needs mu to
 	// deliver a result, so it cannot apply this index before the waiter
@@ -126,18 +187,44 @@ func (r *Replicated) Exec(sql string) (*execution.Result, error) {
 		r.mu.Unlock()
 		return nil, ErrNotLeader
 	}
-	r.waiters[index] = append(r.waiters[index], waiter{reqID, ch})
+	r.waiters[index] = append(r.waiters[index], waiter{req.ID, ch})
 	r.mu.Unlock()
-	defer r.unregister(index, reqID)
+	defer r.unregister(index, req.ID)
 	select {
 	case got := <-ch:
-		if got.reqID != reqID {
+		if got.reqID != req.ID {
 			return nil, ErrLostLeadership
 		}
-		return got.res, got.err
+		return got.reply, got.err
 	case <-time.After(5 * time.Second):
 		return nil, ErrTimeout
 	}
+}
+
+// validate checks a request before it is proposed and again when applied
+// (deterministically, so every node rejects the same entries).
+func (q *Request) validate() error {
+	if len(q.Stmts) == 0 {
+		return errors.New("consensus: empty request")
+	}
+	if q.Client != "" && (!clientRE.MatchString(q.Client) || q.Seq == 0) {
+		return fmt.Errorf("consensus: client ID must match %s and seq must be > 0", clientRE)
+	}
+	for _, s := range q.Stmts {
+		st, err := sql.Parse(s)
+		if err != nil {
+			return err
+		}
+		switch x := st.(type) {
+		case *sql.TxnStmt:
+			return errors.New("consensus: a request is one transaction; BEGIN/COMMIT/ROLLBACK are not allowed in it")
+		case *sql.Select:
+			if x.AsOf != nil && len(q.Stmts) > 1 {
+				return errors.New("consensus: AS OF only as a request of its own")
+			}
+		}
+	}
+	return nil
 }
 
 // unregister removes only this request's waiter at index.
@@ -167,20 +254,20 @@ func (r *Replicated) applyLoop(ch <-chan ApplyMsg, applied uint64) {
 		case <-r.stop:
 			return
 		}
-		i := bytes.IndexByte(m.Command, '\n')
-		if i < 0 {
-			continue
-		}
 		if uint64(m.Index) <= applied {
 			continue // already durable in this copy before the restart
 		}
-		reqID, q := string(m.Command[:i]), string(m.Command[i+1:])
-		res, err := r.apply(m.Index, q)
+		var req Request
+		var reply *Reply
+		err := json.Unmarshal(m.Command, &req)
+		if err == nil {
+			reply, err = r.apply(m.Index, &req)
+		}
 		if environmental(err) {
 			r.mu.Lock()
 			r.failed = err
 			for _, w := range r.waiters[m.Index] {
-				w.ch <- result{reqID: reqID, err: err}
+				w.ch <- result{reqID: req.ID, err: err}
 			}
 			r.mu.Unlock()
 			r.rf.Kill() // stop voting and leading with a divergent copy
@@ -188,37 +275,120 @@ func (r *Replicated) applyLoop(ch <-chan ApplyMsg, applied uint64) {
 		}
 		r.mu.Lock()
 		// Every waiter at this index learns what committed there; each
-		// compares the reqID with its own.
+		// compares the request ID with its own.
 		for _, w := range r.waiters[m.Index] {
-			w.ch <- result{reqID: reqID, res: res, err: err}
+			w.ch <- result{reqID: req.ID, reply: reply, err: err}
 		}
 		r.mu.Unlock()
 	}
 }
 
-// apply runs one committed statement. A SELECT reads a snapshot without
-// committing. Anything else runs in a transaction stamped with the log
-// index; a statement that fails (deterministically: same error on every
-// node) changes nothing and records nothing, so re-applying it after a
-// crash fails the same way.
-func (r *Replicated) apply(index int, q string) (*execution.Result, error) {
-	if st, err := sql.Parse(q); err == nil {
-		if _, ok := st.(*sql.Select); ok {
-			return r.db.Query(q)
+// apply runs one committed request. A request of SELECTs only reads a
+// snapshot and commits nothing. Anything else runs in one transaction
+// stamped with the log index; a request that fails (deterministically: the
+// same error on every node) changes nothing and records nothing, so
+// re-applying it after a crash fails the same way.
+func (r *Replicated) apply(index int, req *Request) (*Reply, error) {
+	if err := req.validate(); err != nil {
+		return nil, err
+	}
+	readOnly := true
+	for _, s := range req.Stmts {
+		if st, _ := sql.Parse(s); st != nil {
+			if _, ok := st.(*sql.Select); !ok {
+				readOnly = false
+			}
 		}
 	}
+	if readOnly && len(req.Stmts) == 1 {
+		res, err := r.db.Query(req.Stmts[0])
+		if err != nil {
+			return nil, err
+		}
+		return &Reply{Results: []*execution.Result{res}}, nil
+	}
+
 	tx := r.db.Begin()
 	tx.SetApplyIndex(uint64(index))
-	res, err := tx.Exec(q)
-	if err != nil {
-		tx.Rollback()
-		return nil, err
+	var found bool
+	if req.Client != "" && !readOnly {
+		res, err := tx.Exec(fmt.Sprintf("SELECT seq, result FROM %s WHERE client = '%s'", clientsTable, req.Client))
+		if err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+		if found = len(res.Rows) > 0; found {
+			last := uint64(res.Rows[0][0].Int())
+			if req.Seq <= last {
+				tx.Rollback()
+				if req.Seq < last {
+					return nil, fmt.Errorf("%w: seq %d, last applied %d", ErrStaleRequest, req.Seq, last)
+				}
+				return decodeSummary(res.Rows[0][1].Str(), len(req.Stmts))
+			}
+		}
+	}
+	reply := &Reply{}
+	for _, s := range req.Stmts {
+		res, err := tx.Exec(s)
+		if err != nil {
+			tx.Rollback()
+			return nil, err
+		}
+		reply.Results = append(reply.Results, res)
+	}
+	if readOnly {
+		tx.Rollback() // reads only: nothing to commit, no CSN
+		return reply, nil
+	}
+	if req.Client != "" {
+		// The summary's CSN is the one this commit will get: requests are
+		// applied one at a time, so it is the next CSN.
+		csn := r.db.LastCSN() + 1
+		sum := encodeSummary(csn, reply.Results)
+		q := fmt.Sprintf("INSERT INTO %s VALUES ('%s', %d, '%s')", clientsTable, req.Client, req.Seq, sum)
+		if found {
+			q = fmt.Sprintf("UPDATE %s SET seq = %d, result = '%s' WHERE client = '%s'", clientsTable, req.Seq, sum, req.Client)
+		}
+		if _, err := tx.Exec(q); err != nil {
+			tx.Rollback()
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	res.CommitCSN = tx.CSN()
-	return res, nil
+	for _, res := range reply.Results {
+		res.CommitCSN = tx.CSN()
+	}
+	return reply, nil
+}
+
+// encodeSummary records what a duplicate needs: "csn:ra,ra,...".
+func encodeSummary(csn transaction.CSN, results []*execution.Result) string {
+	parts := make([]string, len(results))
+	for i, res := range results {
+		parts[i] = strconv.Itoa(res.RowsAffected)
+	}
+	return fmt.Sprintf("%d:%s", csn, strings.Join(parts, ","))
+}
+
+func decodeSummary(s string, n int) (*Reply, error) {
+	csnText, ras, ok := strings.Cut(s, ":")
+	csn, err := strconv.ParseUint(csnText, 10, 64)
+	parts := strings.Split(ras, ",")
+	if !ok || err != nil || len(parts) != n {
+		return nil, fmt.Errorf("consensus: corrupt %s summary %q", clientsTable, s)
+	}
+	reply := &Reply{Duplicate: true}
+	for _, p := range parts {
+		ra, err := strconv.Atoi(p)
+		if err != nil {
+			return nil, fmt.Errorf("consensus: corrupt %s summary %q", clientsTable, s)
+		}
+		reply.Results = append(reply.Results, &execution.Result{RowsAffected: ra, CommitCSN: transaction.CSN(csn)})
+	}
+	return reply, nil
 }
 
 // environmental reports errors that come from this node's storage rather
