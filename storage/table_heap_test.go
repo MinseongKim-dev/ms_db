@@ -275,3 +275,32 @@ func TestTableHeapAbandonedScanHoldsNoPins(t *testing.T) {
 	}
 	checkHeapNoPins(t, bp)
 }
+
+// Overwrite replaces a tuple's bytes in place, keeping its RID, and refuses
+// any change of length (that would need the tuple to move).
+func TestTableHeapOverwrite(t *testing.T) {
+	th, bp, _, _ := openHeap(t)
+	want := insertAll(t, th, [][]byte{[]byte("abc"), []byte("defg")})
+	var rid RID
+	for r, v := range want {
+		if string(v) == "abc" {
+			rid = r
+		}
+	}
+	if err := th.Overwrite(rid, []byte("xyz")); err != nil {
+		t.Fatal(err)
+	}
+	want[rid] = []byte("xyz")
+	checkHeap(t, th, want)
+
+	if err := th.Overwrite(rid, []byte("toolong")); !errors.Is(err, ErrTupleSizeChanged) {
+		t.Fatalf("length-changing overwrite: err=%v, want ErrTupleSizeChanged", err)
+	}
+	if err := th.Delete(rid); err != nil {
+		t.Fatal(err)
+	}
+	if err := th.Overwrite(rid, []byte("xyz")); !errors.Is(err, ErrSlotNotFound) {
+		t.Fatalf("overwrite of deleted slot: err=%v, want ErrSlotNotFound", err)
+	}
+	checkHeapNoPins(t, bp)
+}

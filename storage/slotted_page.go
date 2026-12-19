@@ -15,6 +15,7 @@ var (
 	ErrTupleTooLarge      = errors.New("storage: tuple larger than MaxTupleSize")
 	ErrSlotNotFound       = errors.New("storage: slot does not exist or was deleted")
 	ErrCorruptSlottedPage = errors.New("storage: corrupt slotted page header")
+	ErrTupleSizeChanged   = errors.New("storage: in-place overwrite must keep the tuple length")
 )
 
 const (
@@ -163,6 +164,20 @@ func (p *SlottedPage) Delete(id SlotID) error {
 		n--
 	}
 	p.setNumSlots(n)
+	return nil
+}
+
+// Overwrite replaces the bytes of the tuple in slot id with data of the same
+// length, so the tuple never moves and its slot ID stays valid.
+func (p *SlottedPage) Overwrite(id SlotID, data []byte) error {
+	off, n, err := p.liveSlot(id)
+	if err != nil {
+		return err
+	}
+	if len(data) != n {
+		return fmt.Errorf("%w: %d -> %d bytes", ErrTupleSizeChanged, n, len(data))
+	}
+	copy(p.data[off:off+n], data)
 	return nil
 }
 

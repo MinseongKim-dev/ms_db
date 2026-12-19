@@ -13,7 +13,12 @@ import (
 // Sort runs before Projection so ORDER BY may use columns that are not
 // selected.
 func (db *DB) planSelect(s *sql.Select) (Executor, []string, error) {
-	plan, err := db.planFrom(s)
+	return db.planSelectTx(nil, s)
+}
+
+// planSelectTx plans s to run under tx; its scans take table S locks.
+func (db *DB) planSelectTx(tx *Tx, s *sql.Select) (Executor, []string, error) {
+	plan, err := db.planFrom(tx, s)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -90,12 +95,12 @@ func itemName(it sql.SelectItem) string {
 }
 
 // planFrom plans the FROM table and the optional JOIN.
-func (db *DB) planFrom(s *sql.Select) (Executor, error) {
+func (db *DB) planFrom(tx *Tx, s *sql.Select) (Executor, error) {
 	lt, err := db.cat.Table(s.From.Name)
 	if err != nil {
 		return nil, err
 	}
-	left := NewSeqScan(lt, s.From.Alias)
+	left := newTxnSeqScan(tx, lt, s.From.Alias)
 	if s.Join == nil {
 		return left, nil
 	}
@@ -106,7 +111,7 @@ func (db *DB) planFrom(s *sql.Select) (Executor, error) {
 	if err != nil {
 		return nil, err
 	}
-	right := NewSeqScan(rt, s.Join.Table.Alias)
+	right := newTxnSeqScan(tx, rt, s.Join.Table.Alias)
 
 	if db.opts.Join != JoinNestedLoop {
 		if lk, rk, ok := equiKeys(s.Join.On, left.Schema(), right.Schema()); ok {
@@ -191,7 +196,7 @@ func bindExpr(e sql.Expr, s *Schema) (Expr, Type, error) {
 	return nil, 0, fmt.Errorf("execution: unsupported expression %s", e)
 }
 
-// combine builds a comparison or logical node, rejecting comparisons whose
+// combine builds an arithmetic, comparison or logical node, rejecting comparisons whose
 // operand types are known to differ.
 func combine(x *sql.Binary, l Expr, lt Type, r Expr, rt Type) (Expr, Type, error) {
 	switch x.Op {
@@ -199,6 +204,16 @@ func combine(x *sql.Binary, l Expr, lt Type, r Expr, rt Type) (Expr, Type, error
 		return And(l, r), TypeInt, nil
 	case "OR":
 		return Or(l, r), TypeInt, nil
+	case "+", "-":
+		for _, t := range []Type{lt, rt} {
+			if t != 0 && t != TypeInt {
+				return nil, 0, fmt.Errorf("%w: %s applies %s to %s", ErrTypeMismatch, x, x.Op, t)
+			}
+		}
+		if x.Op == "+" {
+			return Add(l, r), TypeInt, nil
+		}
+		return Sub(l, r), TypeInt, nil
 	}
 	if lt != 0 && rt != 0 && lt != rt {
 		return nil, 0, fmt.Errorf("%w: %s compares %s with %s", ErrTypeMismatch, x, lt, rt)

@@ -141,3 +141,33 @@ func matches(pred Expr, t Tuple) (bool, error) {
 	b, known, err := truth(v)
 	return b && known, err
 }
+
+type arithExpr struct {
+	sub  bool
+	l, r Expr
+}
+
+// Add and Sub are INT arithmetic; NULL in, NULL out. Overflow wraps.
+func Add(l, r Expr) Expr { return arithExpr{false, l, r} }
+func Sub(l, r Expr) Expr { return arithExpr{true, l, r} }
+
+func (e arithExpr) Eval(t Tuple) (Value, error) {
+	l, err := e.l.Eval(t)
+	if err != nil {
+		return Value{}, err
+	}
+	r, err := e.r.Eval(t)
+	if err != nil {
+		return Value{}, err
+	}
+	if l.IsNull() || r.IsNull() {
+		return Null(), nil
+	}
+	if l.Type() != TypeInt || r.Type() != TypeInt {
+		return Value{}, fmt.Errorf("%w: arithmetic on %s and %s", ErrTypeMismatch, l.Type(), r.Type())
+	}
+	if e.sub {
+		return IntValue(l.Int() - r.Int()), nil
+	}
+	return IntValue(l.Int() + r.Int()), nil
+}

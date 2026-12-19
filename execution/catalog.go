@@ -1,38 +1,139 @@
 package execution
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/MinseongKim-dev/ms_db/execution/sql"
 	"github.com/MinseongKim-dev/ms_db/storage"
 )
 
 // TableInfo is one table: its schema and the heap holding its rows.
+//
+// Each stored row is one flag byte followed by the encoded tuple. The flag
+// marks a row deleted by a transaction that has not finished yet: the row
+// stays in place (same RID, same length) so an abort can clear the flag
+// again, and commit removes it physically. Scans skip flagged rows; under
+// 2PL only the deleting transaction itself can reach them.
+//
+// latch protects the heap's pages and its first/last pointers for the length
+// of one heap call. It is a short-term physical latch, not a transaction
+// lock: transaction isolation comes from the lock manager.
 type TableInfo struct {
 	Name   string
 	Schema *Schema
 	Heap   *storage.TableHeap
 
-	dm *storage.DiskManager
-	bp *storage.BufferPool
+	latch sync.Mutex
+	dm    *storage.DiskManager
+	bp    *storage.BufferPool
 }
 
-// Insert encodes t against the table schema and appends it.
+// Row layout. Every stored row is a header followed by the encoded tuple;
+// these helpers are the only code that knows the header's shape, so a
+// format change (MVCC version stamps in Phase 3b) is confined to them and
+// to formatVersion.
+const (
+	rowHeaderSize      = 1
+	rowLive       byte = 0
+	rowDeleted    byte = 1
+)
+
+func makeRow(tuple []byte) []byte  { return append([]byte{rowLive}, tuple...) }
+func rowIsDeleted(row []byte) bool { return row[0] == rowDeleted }
+func rowTuple(row []byte) []byte   { return row[rowHeaderSize:] }
+func setRowDeleted(row []byte, deleted bool) {
+	row[0] = rowLive
+	if deleted {
+		row[0] = rowDeleted
+	}
+}
+
+// Insert encodes t against the table schema and appends it as a live row.
+// It takes no transaction lock and registers no undo: it is for loading the
+// catalog and for executor tests. SQL INSERT goes through Tx.insertRow.
 func (ti *TableInfo) Insert(t Tuple) (storage.RID, error) {
 	b, err := EncodeTuple(ti.Schema, t)
 	if err != nil {
 		return storage.RID{}, err
 	}
-	return ti.Heap.Insert(b)
+	return ti.insertEncoded(b)
 }
 
-// count scans the heap; the planner uses it to pick the hash-join build side.
+func (ti *TableInfo) insertEncoded(b []byte) (storage.RID, error) {
+	row := makeRow(b)
+	if len(row) > storage.MaxHeapTupleSize {
+		return storage.RID{}, fmt.Errorf("%w: row is %d bytes", storage.ErrTupleTooLarge, len(row))
+	}
+	ti.latch.Lock()
+	defer ti.latch.Unlock()
+	return ti.Heap.Insert(row)
+}
+
+// setDeleted flips the delete flag of the row at rid in place.
+func (ti *TableInfo) setDeleted(rid storage.RID, deleted bool) error {
+	ti.latch.Lock()
+	defer ti.latch.Unlock()
+	row, err := ti.Heap.Get(rid)
+	if err != nil {
+		return err
+	}
+	setRowDeleted(row, deleted)
+	return ti.Heap.Overwrite(rid, row)
+}
+
+// remove deletes the row at rid physically.
+func (ti *TableInfo) remove(rid storage.RID) error {
+	ti.latch.Lock()
+	defer ti.latch.Unlock()
+	return ti.Heap.Delete(rid)
+}
+
+// rowIter returns live rows in RID order, taking the latch per row so other
+// transactions' heap calls interleave between rows.
+type rowIter struct {
+	ti *TableInfo
+	it *storage.TableIterator
+}
+
+func (ti *TableInfo) rows() *rowIter {
+	ti.latch.Lock()
+	defer ti.latch.Unlock()
+	return &rowIter{ti: ti, it: ti.Heap.Iterator()}
+}
+
+func (r *rowIter) Next() (storage.RID, Tuple, bool, error) {
+	for {
+		r.ti.latch.Lock()
+		rid, b, ok, err := r.it.Next()
+		r.ti.latch.Unlock()
+		if err != nil || !ok {
+			return storage.RID{}, nil, false, err
+		}
+		if len(b) < rowHeaderSize {
+			return storage.RID{}, nil, false, fmt.Errorf("%w: short row at %v", errCorruptTuple, rid)
+		}
+		if rowIsDeleted(b) {
+			continue
+		}
+		t, err := DecodeTuple(r.ti.Schema, rowTuple(b))
+		return rid, t, err == nil, err
+	}
+}
+
+// count returns the number of live rows; the planner uses it to pick the
+// hash-join build side. It takes no transaction lock, so it may count rows
+// of uncommitted transactions; that only affects a heuristic.
 func (ti *TableInfo) count() (int, error) {
 	n := 0
-	it := ti.Heap.Iterator()
+	it := ti.rows()
 	for {
 		_, _, ok, err := it.Next()
 		if err != nil || !ok {
@@ -47,10 +148,12 @@ func (ti *TableInfo) count() (int, error) {
 //	catalog.db    a TableHeap of (name VARCHAR, columns VARCHAR) rows, where
 //	              columns is "col:TYPE,col:TYPE"
 //	<name>.tbl    one TableHeap file per table
+//	FORMAT        the on-disk format version (formatVersion)
 //
 // Each file gets its own BufferPool of poolSize frames, because a
 // BufferPool serves exactly one DiskManager.
 type Catalog struct {
+	mu       sync.RWMutex // guards tables
 	dir      string
 	poolSize int
 	meta     *TableInfo
@@ -62,8 +165,44 @@ var (
 	metaSchema = NewSchema(Column{Name: "name", Type: TypeVarchar}, Column{Name: "columns", Type: TypeVarchar})
 )
 
+// formatVersion is the on-disk layout this code reads and writes. Bump it
+// whenever the row or page layout changes:
+//
+//	1  Phase 2: rows are bare encoded tuples (no FORMAT file)
+//	2  Phase 3a: one header byte (delete flag) before each tuple
+const formatVersion = 2
+
+const formatFile = "FORMAT"
+
+// ErrIncompatibleFormat means dir was written by a different on-disk format.
+// There is no migration: the files would otherwise be misread silently.
+var ErrIncompatibleFormat = errors.New("execution: database directory uses an incompatible on-disk format")
+
+// checkFormat verifies dir's format version, stamping a new directory.
+func checkFormat(dir string) error {
+	path := filepath.Join(dir, formatFile)
+	b, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		v, perr := strconv.Atoi(strings.TrimSpace(string(b)))
+		if perr != nil || v != formatVersion {
+			return fmt.Errorf("%w: %s says %q, this build uses %d", ErrIncompatibleFormat, formatFile, strings.TrimSpace(string(b)), formatVersion)
+		}
+		return nil
+	case !errors.Is(err, os.ErrNotExist):
+		return err
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "catalog.db")); err == nil && fi.Size() > 0 {
+		return fmt.Errorf("%w: catalog has no %s file, so it predates format %d", ErrIncompatibleFormat, formatFile, formatVersion)
+	}
+	return os.WriteFile(path, []byte(strconv.Itoa(formatVersion)+"\n"), 0o644)
+}
+
 // OpenCatalog opens (or creates) the catalog in dir and every table in it.
 func OpenCatalog(dir string, poolSize int) (*Catalog, error) {
+	if err := checkFormat(dir); err != nil {
+		return nil, err
+	}
 	c := &Catalog{dir: dir, poolSize: poolSize, tables: map[string]*TableInfo{}}
 	meta, err := c.openHeap("catalog.db", "catalog", metaSchema)
 	if err != nil {
@@ -71,20 +210,15 @@ func OpenCatalog(dir string, poolSize int) (*Catalog, error) {
 	}
 	c.meta = meta
 
-	it := meta.Heap.Iterator()
+	it := meta.rows()
 	for {
-		_, b, ok, err := it.Next()
+		_, row, ok, err := it.Next()
 		if err != nil {
 			c.Close()
 			return nil, err
 		}
 		if !ok {
 			break
-		}
-		row, err := DecodeTuple(metaSchema, b)
-		if err != nil {
-			c.Close()
-			return nil, err
 		}
 		cols, err := parseColumns(row[1].Str())
 		if err != nil {
@@ -127,7 +261,9 @@ func (c *Catalog) openTable(name string, cols []Column) (*TableInfo, error) {
 
 // CreateTable adds a table and persists its definition.
 func (c *Catalog) CreateTable(name string, cols []Column) (*TableInfo, error) {
-	if !identRE.MatchString(name) || name == "catalog" {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !identRE.MatchString(name) || name == "catalog" || sql.IsReserved(name) {
 		return nil, fmt.Errorf("execution: invalid table name %q", name)
 	}
 	if _, ok := c.tables[name]; ok {
@@ -139,7 +275,7 @@ func (c *Catalog) CreateTable(name string, cols []Column) (*TableInfo, error) {
 	seen := map[string]bool{}
 	var spec []string
 	for _, col := range cols {
-		if !identRE.MatchString(col.Name) || seen[col.Name] {
+		if !identRE.MatchString(col.Name) || seen[col.Name] || sql.IsReserved(col.Name) {
 			return nil, fmt.Errorf("execution: invalid or duplicate column %q", col.Name)
 		}
 		if col.Type != TypeInt && col.Type != TypeVarchar {
@@ -185,6 +321,8 @@ func parseColumns(spec string) ([]Column, error) {
 
 // Table looks up a table by name.
 func (c *Catalog) Table(name string) (*TableInfo, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	ti, ok := c.tables[name]
 	if !ok {
 		return nil, fmt.Errorf("execution: unknown table %q", name)
@@ -194,6 +332,8 @@ func (c *Catalog) Table(name string) (*TableInfo, error) {
 
 // Tables returns the table names in sorted order.
 func (c *Catalog) Tables() []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	names := make([]string, 0, len(c.tables))
 	for n := range c.tables {
 		names = append(names, n)
@@ -205,6 +345,8 @@ func (c *Catalog) Tables() []string {
 // PinnedPages sums pinned pages across every pool; a finished query must
 // leave it at zero.
 func (c *Catalog) PinnedPages() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	n := 0
 	if c.meta != nil {
 		n += c.meta.bp.NumPinnedPages()
@@ -217,6 +359,8 @@ func (c *Catalog) PinnedPages() int {
 
 // Close flushes every pool and closes every file, returning the first error.
 func (c *Catalog) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	var first error
 	all := make([]*TableInfo, 0, len(c.tables)+1)
 	for _, ti := range c.tables {

@@ -66,6 +66,40 @@ type Select struct {
 	OrderBy []OrderItem
 }
 
+// Assignment is one SET col = expr in UPDATE.
+type Assignment struct {
+	Column string
+	Value  Expr
+}
+
+// Update is UPDATE table SET col = expr, ... [WHERE cond].
+type Update struct {
+	Table string
+	Set   []Assignment
+	Where Expr
+}
+
+// Delete is DELETE FROM table [WHERE cond].
+type Delete struct {
+	Table string
+	Where Expr
+}
+
+// TxnControl is BEGIN, COMMIT or ROLLBACK.
+type TxnControl uint8
+
+const (
+	TxnBegin TxnControl = iota + 1
+	TxnCommit
+	TxnRollback
+)
+
+// TxnStmt is a transaction control statement.
+type TxnStmt struct{ Op TxnControl }
+
+func (*Update) stmt()      {}
+func (*Delete) stmt()      {}
+func (*TxnStmt) stmt()     {}
 func (*CreateTable) stmt() {}
 func (*Insert) stmt()      {}
 func (*Select) stmt()      {}
@@ -89,7 +123,8 @@ type IntLit struct{ V int64 }
 // StrLit is a 'string' literal.
 type StrLit struct{ V string }
 
-// Binary is a comparison (= <> < <= > >=) or a logical AND/OR.
+// Binary is arithmetic (+ -), a comparison (= <> < <= > >=) or a logical
+// AND/OR.
 type Binary struct {
 	Op   string
 	L, R Expr
