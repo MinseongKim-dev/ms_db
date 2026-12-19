@@ -130,20 +130,27 @@ func verifyTree(t *testing.T, bt *BTree) {
 	defer checkNoPins(t, bt)
 	var leaves []PageID
 	leafDepth := -1
-	var walk func(id PageID, lo, hi *int64, depth int, isRoot bool)
-	walk = func(id PageID, lo, hi *int64, depth int, isRoot bool) {
+	type entry struct {
+		k int64
+		r RID
+	}
+	var walk func(id PageID, lo, hi *entry, depth int, isRoot bool)
+	walk = func(id PageID, lo, hi *entry, depth int, isRoot bool) {
 		n, err := bt.readNode(id)
 		if err != nil {
 			t.Fatalf("read node %d: %v", id, err)
 		}
+		if len(n.rids) != len(n.keys) {
+			t.Fatalf("node %d: %d keys but %d rids", id, len(n.keys), len(n.rids))
+		}
 		for i := 1; i < len(n.keys); i++ {
-			if n.keys[i-1] >= n.keys[i] {
-				t.Fatalf("node %d: keys not strictly increasing: %v", id, n.keys)
+			if !entryLess(n.keys[i-1], n.rids[i-1], n.keys[i], n.rids[i]) {
+				t.Fatalf("node %d: entries not strictly increasing: %v %v", id, n.keys, n.rids)
 			}
 		}
-		for _, k := range n.keys {
-			if (lo != nil && k < *lo) || (hi != nil && k >= *hi) {
-				t.Fatalf("node %d: key %d outside bounds", id, k)
+		for i, k := range n.keys {
+			if (lo != nil && entryLess(k, n.rids[i], lo.k, lo.r)) || (hi != nil && !entryLess(k, n.rids[i], hi.k, hi.r)) {
+				t.Fatalf("node %d: entry (%d,%v) outside bounds", id, k, n.rids[i])
 			}
 		}
 		if n.leaf {
@@ -170,10 +177,10 @@ func verifyTree(t *testing.T, bt *BTree) {
 		for i, c := range n.children {
 			cl, ch := lo, hi
 			if i > 0 {
-				cl = &n.keys[i-1]
+				cl = &entry{n.keys[i-1], n.rids[i-1]}
 			}
 			if i < len(n.keys) {
-				ch = &n.keys[i]
+				ch = &entry{n.keys[i], n.rids[i]}
 			}
 			walk(c, cl, ch, depth+1, false)
 		}
@@ -572,4 +579,72 @@ func TestBTreeWithOneFramePool(t *testing.T) {
 	}
 	verifyTree(t, bt)
 	checkContents(t, bt, want)
+}
+
+// TestDuplicateKeysChurn drives a Duplicates tree with heavy key repetition
+// (many row versions of the same value) against a model: SearchAll must
+// return exactly the live RIDs per key, DeleteEntry must remove one exact
+// entry, and the structure must stay valid through splits and merges.
+func TestDuplicateKeysChurn(t *testing.T) {
+	bt, _, _ := openTree(t, &BTreeOptions{LeafMax: 4, InternalMax: 4, Duplicates: true})
+	rng := rand.New(rand.NewSource(7))
+	model := map[int64]map[RID]bool{}
+	var live []struct {
+		k int64
+		r RID
+	}
+	for step := 0; step < 4000; step++ {
+		if len(live) == 0 || rng.Intn(3) != 0 {
+			k := int64(rng.Intn(12)) // few distinct keys: long duplicate runs
+			r := RID{Page: PageID(rng.Intn(50)), Slot: SlotID(rng.Intn(20))}
+			err := bt.Insert(k, r)
+			if model[k][r] {
+				if !errors.Is(err, ErrDuplicateKey) {
+					t.Fatalf("re-insert of (%d,%v): %v", k, r, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("insert (%d,%v): %v", k, r, err)
+			}
+			if model[k] == nil {
+				model[k] = map[RID]bool{}
+			}
+			model[k][r] = true
+			live = append(live, struct {
+				k int64
+				r RID
+			}{k, r})
+		} else {
+			i := rng.Intn(len(live))
+			e := live[i]
+			live[i] = live[len(live)-1]
+			live = live[:len(live)-1]
+			if err := bt.DeleteEntry(e.k, e.r); err != nil {
+				t.Fatalf("delete (%d,%v): %v", e.k, e.r, err)
+			}
+			delete(model[e.k], e.r)
+			if err := bt.DeleteEntry(e.k, e.r); !errors.Is(err, ErrKeyNotFound) {
+				t.Fatalf("second delete of (%d,%v): %v", e.k, e.r, err)
+			}
+		}
+		if step%200 == 0 {
+			verifyTree(t, bt)
+		}
+	}
+	verifyTree(t, bt)
+	for k := int64(-1); k <= 12; k++ {
+		got, err := bt.SearchAll(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != len(model[k]) {
+			t.Fatalf("key %d: %d rids, model has %d", k, len(got), len(model[k]))
+		}
+		for i, r := range got {
+			if !model[k][r] || (i > 0 && !entryLess(k, got[i-1], k, r)) {
+				t.Fatalf("key %d: unexpected or unordered rid %v in %v", k, r, got)
+			}
+		}
+	}
 }

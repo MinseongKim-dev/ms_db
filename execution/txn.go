@@ -96,6 +96,8 @@ func (tx *Tx) exec(query string) (*Result, error) {
 	switch s := st.(type) {
 	case *sql.CreateTable:
 		return tx.db.createTable(s)
+	case *sql.CreateIndex:
+		return tx.db.createIndex(s)
 	case *sql.Insert:
 		return tx.db.insert(tx, s)
 	case *sql.Update:
@@ -207,7 +209,10 @@ func (tx *Tx) matchRows(ti *TableInfo, where sql.Expr) ([]matchedRow, error) {
 		return nil, err
 	}
 	var out []matchedRow
-	it := ti.rows(rc.visible)
+	it, err := ti.source(rc.visible, ti.Name, where)
+	if err != nil {
+		return nil, err
+	}
 	for {
 		rid, t, ok, err := it.Next()
 		if err != nil {

@@ -28,6 +28,9 @@ type Options struct {
 	PoolSize  int           // frames per table file (default 64)
 	Join      JoinAlgorithm // default JoinAuto
 	BlockSize int           // left rows per nested-loop block (default 128)
+	// IndexFanout caps keys per index B+Tree node (0: page-sized nodes).
+	// Small values make index trees tall enough to watch in Studio.
+	IndexFanout int
 
 	// WAL, if set, receives every heap change; commits flush it before the
 	// commit record is written. The engine package supplies it after
@@ -67,7 +70,7 @@ type DB struct {
 func Open(dir string, opts *Options) (*DB, error) {
 	o := Options{PoolSize: 64, BlockSize: 128}
 	if opts != nil {
-		o.Join, o.WAL = opts.Join, opts.WAL
+		o.Join, o.WAL, o.IndexFanout = opts.Join, opts.WAL, opts.IndexFanout
 		if opts.PoolSize > 0 {
 			o.PoolSize = opts.PoolSize
 		}
@@ -84,7 +87,7 @@ func Open(dir string, opts *Options) (*DB, error) {
 		// pages. Only engine.Open (which recovers first) may open this.
 		return nil, fmt.Errorf("execution: %s has a write-ahead log to recover; open it with engine.Open", dir)
 	}
-	cat, err := OpenCatalogLogged(dir, o.PoolSize, logger)
+	cat, err := openCatalog(dir, o.PoolSize, logger, o.IndexFanout)
 	if err != nil {
 		return nil, err
 	}
@@ -202,6 +205,20 @@ func (db *DB) createTable(s *sql.CreateTable) (*Result, error) {
 	}
 	// DDL is not transactional: make the catalog entry durable at once, or
 	// a crash could forget a table whose file and rows survive.
+	if db.wal != nil {
+		if err := db.wal.Flush(); err != nil {
+			return nil, err
+		}
+	}
+	return &Result{}, nil
+}
+
+func (db *DB) createIndex(s *sql.CreateIndex) (*Result, error) {
+	if _, err := db.cat.CreateIndex(s.Name, s.Table, s.Column); err != nil {
+		return nil, err
+	}
+	// The definition row must be durable like CREATE TABLE's; the index
+	// contents are rebuilt from the heap at every open.
 	if db.wal != nil {
 		if err := db.wal.Flush(); err != nil {
 			return nil, err

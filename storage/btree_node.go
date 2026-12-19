@@ -21,8 +21,8 @@ const (
 	// Node header: type(1) | numKeys(2) | next leaf PageID(4) | pad(1).
 	nodeHeaderSize = 8
 
-	leafEntrySize     = 8 + 4 + 2 // key | RID.Page | RID.Slot
-	internalEntrySize = 8 + 4     // key | child PageID
+	leafEntrySize     = 8 + 4 + 2     // key | RID.Page | RID.Slot
+	internalEntrySize = 8 + 4 + 2 + 4 // key | separator RID | child PageID
 
 	// Largest key counts a node page can hold. An internal node stores one
 	// more child than keys: child0 | (key1, child1) | (key2, child2) ...
@@ -36,7 +36,7 @@ const (
 type node struct {
 	leaf     bool
 	keys     []int64
-	rids     []RID    // leaf only: rids[i] belongs to keys[i]
+	rids     []RID    // leaf: rids[i] belongs to keys[i]; internal: separator tiebreakers
 	children []PageID // internal only: len(children) == len(keys)+1
 	next     PageID   // leaf only: right sibling, or InvalidPageID
 }
@@ -74,7 +74,9 @@ func (n *node) encode(buf []byte) {
 	off += 4
 	for i, k := range n.keys {
 		binary.LittleEndian.PutUint64(buf[off:], uint64(k))
-		binary.LittleEndian.PutUint32(buf[off+8:], uint32(n.children[i+1]))
+		binary.LittleEndian.PutUint32(buf[off+8:], uint32(n.rids[i].Page))
+		binary.LittleEndian.PutUint16(buf[off+12:], uint16(n.rids[i].Slot))
+		binary.LittleEndian.PutUint32(buf[off+14:], uint32(n.children[i+1]))
 		off += internalEntrySize
 	}
 }
@@ -108,12 +110,17 @@ func decodeNode(buf []byte) (*node, error) {
 			return nil, fmt.Errorf("%w: internal node claims %d keys", ErrCorruptNode, count)
 		}
 		n.keys = make([]int64, count)
+		n.rids = make([]RID, count)
 		n.children = make([]PageID, count+1)
 		n.children[0] = PageID(binary.LittleEndian.Uint32(buf[off:]))
 		off += 4
 		for i := 0; i < count; i++ {
 			n.keys[i] = int64(binary.LittleEndian.Uint64(buf[off:]))
-			n.children[i+1] = PageID(binary.LittleEndian.Uint32(buf[off+8:]))
+			n.rids[i] = RID{
+				Page: PageID(binary.LittleEndian.Uint32(buf[off+8:])),
+				Slot: SlotID(binary.LittleEndian.Uint16(buf[off+12:])),
+			}
+			n.children[i+1] = PageID(binary.LittleEndian.Uint32(buf[off+14:]))
 			off += internalEntrySize
 		}
 	default:

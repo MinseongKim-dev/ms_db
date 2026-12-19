@@ -8,7 +8,7 @@ import (
 
 // planSelect turns a SELECT into an executor tree:
 //
-//	SeqScan [⋈ SeqScan] → Filter(WHERE) → [Aggregation] → [Sort] → Projection
+//	SeqScan|IndexScan [⋈ SeqScan] → Filter(WHERE) → [Aggregation] → [Sort] → Projection
 //
 // Sort runs before Projection so ORDER BY may use columns that are not
 // selected.
@@ -100,10 +100,12 @@ func (db *DB) planFrom(rc *readCtx, s *sql.Select) (Executor, error) {
 	if err != nil {
 		return nil, err
 	}
-	left := newTxnSeqScan(rc, lt, s.From.Alias)
 	if s.Join == nil {
-		return left, nil
+		// One table: WHERE may pick an index range (the Filter above still
+		// checks every row).
+		return newTxnScan(rc, lt, s.From.Alias, s.Where), nil
 	}
+	left := newTxnSeqScan(rc, lt, s.From.Alias)
 	if s.Join.Table.Alias == s.From.Alias {
 		return nil, fmt.Errorf("execution: table alias %q used twice; give one an alias", s.From.Alias)
 	}

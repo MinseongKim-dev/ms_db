@@ -188,3 +188,21 @@ func TestParseAsOf(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCreateIndex(t *testing.T) {
+	st, err := Parse("CREATE INDEX kv_k ON kv (k)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ci, ok := st.(*CreateIndex)
+	if !ok || ci.Name != "kv_k" || ci.Table != "kv" || ci.Column != "k" {
+		t.Fatalf("got %#v", st)
+	}
+	// INDEX stays usable as a name.
+	if _, err := Parse("CREATE TABLE index (index INT)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Parse("CREATE INDEX i ON t"); err == nil {
+		t.Fatal("missing column list accepted")
+	}
+}

@@ -33,10 +33,14 @@ type TableInfo struct {
 	Schema *Schema
 	Heap   *storage.TableHeap
 
-	latch sync.Mutex
-	dm    *storage.DiskManager
-	bp    *storage.BufferPool
+	latch   sync.Mutex
+	dm      *storage.DiskManager
+	bp      *storage.BufferPool
+	indexes []*Index // guarded by latch
 }
+
+// Pool exposes the table's buffer pool for read-only observers (Studio).
+func (ti *TableInfo) Pool() *storage.BufferPool { return ti.bp }
 
 // Row layout: xmin uint64 | xmax uint64 | encoded tuple (little-endian).
 // These helpers are the only code that knows the header's shape; a layout
@@ -86,7 +90,19 @@ func (ti *TableInfo) insertVersion(xmin transaction.TxnID, b []byte) (storage.RI
 	}
 	ti.latch.Lock()
 	defer ti.latch.Unlock()
-	return ti.Heap.InsertTxn(uint64(xmin), row)
+	rid, err := ti.Heap.InsertTxn(uint64(xmin), row)
+	if err != nil {
+		return rid, err
+	}
+	// Index the new version in the same critical section, so an index
+	// scan never sees the version without its entry. A failure here fails
+	// the statement (and so its transaction); the version stays invisible.
+	for _, ix := range ti.indexes {
+		if err := ix.add(ti.Schema, rid, row); err != nil {
+			return rid, fmt.Errorf("index %s: %w", ix.Name, err)
+		}
+	}
+	return rid, nil
 }
 
 // stampXmax marks the version at rid deleted by t. Reading the current xmax,
@@ -161,17 +177,21 @@ func (ti *TableInfo) count(vis visibility) (int, error) {
 //	catalog.db    a TableHeap of (name VARCHAR, columns VARCHAR) rows, where
 //	              columns is "col:TYPE,col:TYPE"
 //	<name>.tbl    one TableHeap file per table
+//	<name>.idx    one B+Tree file per index, rebuilt at every open; the
+//	              index's catalog row is (name, "INDEX table(column)")
 //	FORMAT        the on-disk format version (formatVersion)
 //
 // Each file gets its own BufferPool of poolSize frames, because a
 // BufferPool serves exactly one DiskManager.
 type Catalog struct {
-	mu       sync.RWMutex   // guards tables
-	log      storage.Logger // nil: no write-ahead logging
-	dir      string
-	poolSize int
-	meta     *TableInfo
-	tables   map[string]*TableInfo
+	mu          sync.RWMutex   // guards tables and indexes
+	log         storage.Logger // nil: no write-ahead logging
+	dir         string
+	poolSize    int
+	indexFanout int // B+Tree keys per node for indexes; 0: page-sized
+	meta        *TableInfo
+	tables      map[string]*TableInfo
+	indexes     map[string]*Index
 }
 
 var (
@@ -242,16 +262,23 @@ func OpenCatalog(dir string, poolSize int) (*Catalog, error) {
 
 // OpenCatalogLogged is OpenCatalog with every heap logging to l.
 func OpenCatalogLogged(dir string, poolSize int, l storage.Logger) (*Catalog, error) {
+	return openCatalog(dir, poolSize, l, 0)
+}
+
+func openCatalog(dir string, poolSize int, l storage.Logger, indexFanout int) (*Catalog, error) {
 	if err := CheckFormat(dir); err != nil {
 		return nil, err
 	}
-	c := &Catalog{dir: dir, poolSize: poolSize, log: l, tables: map[string]*TableInfo{}}
+	c := &Catalog{dir: dir, poolSize: poolSize, log: l, indexFanout: indexFanout,
+		tables: map[string]*TableInfo{}, indexes: map[string]*Index{}}
 	meta, err := c.openHeap("catalog.db", "catalog", metaSchema)
 	if err != nil {
 		return nil, err
 	}
 	c.meta = meta
 
+	type idxDef struct{ name, table, column string }
+	var idxDefs []idxDef
 	it := meta.rows(nil)
 	for {
 		_, row, ok, err := it.Next()
@@ -262,6 +289,10 @@ func OpenCatalogLogged(dir string, poolSize int, l storage.Logger) (*Catalog, er
 		if !ok {
 			break
 		}
+		if table, column, ok := parseIndexDef(row[1].Str()); ok {
+			idxDefs = append(idxDefs, idxDef{row[0].Str(), table, column})
+			continue
+		}
 		cols, err := parseColumns(row[1].Str())
 		if err != nil {
 			c.Close()
@@ -271,6 +302,20 @@ func OpenCatalogLogged(dir string, poolSize int, l storage.Logger) (*Catalog, er
 			c.Close()
 			return nil, err
 		}
+	}
+	// Indexes are rebuilt from the (already recovered) heaps.
+	for _, d := range idxDefs {
+		ti, ok := c.tables[d.table]
+		if !ok {
+			c.Close()
+			return nil, fmt.Errorf("execution: index %q on unknown table %q", d.name, d.table)
+		}
+		ix, err := c.openIndex(d.name, ti, d.column)
+		if err != nil {
+			c.Close()
+			return nil, fmt.Errorf("execution: rebuilding index %q: %w", d.name, err)
+		}
+		c.indexes[d.name] = ix
 	}
 	return c, nil
 }
@@ -310,6 +355,9 @@ func (c *Catalog) CreateTable(name string, cols []Column) (*TableInfo, error) {
 	}
 	if _, ok := c.tables[name]; ok {
 		return nil, fmt.Errorf("execution: table %q already exists", name)
+	}
+	if _, ok := c.indexes[name]; ok {
+		return nil, fmt.Errorf("execution: %q is already an index name", name)
 	}
 	if len(cols) == 0 {
 		return nil, fmt.Errorf("execution: table %q has no columns", name)
@@ -396,6 +444,9 @@ func (c *Catalog) PinnedPages() int {
 	for _, ti := range c.tables {
 		n += ti.bp.NumPinnedPages()
 	}
+	for _, ix := range c.indexes {
+		n += ix.bp.NumPinnedPages()
+	}
 	return n
 }
 
@@ -424,8 +475,13 @@ func (c *Catalog) Close() error {
 		if err := ti.dm.Close(); err != nil && first == nil {
 			first = err
 		}
+		// Index files are rebuilt at the next open: close without flushing.
+		for _, ix := range ti.indexes {
+			ix.dm.Close()
+		}
+		ti.indexes = nil
 		ti.latch.Unlock()
 	}
-	c.tables, c.meta = map[string]*TableInfo{}, nil
+	c.tables, c.meta, c.indexes = map[string]*TableInfo{}, nil, map[string]*Index{}
 	return first
 }

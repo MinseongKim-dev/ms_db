@@ -3,6 +3,8 @@ package execution
 import (
 	"fmt"
 	"sort"
+
+	"github.com/MinseongKim-dev/ms_db/execution/sql"
 )
 
 // Executor is a Volcano-style iterator. Init (re)starts it from the
@@ -43,7 +45,11 @@ type seqScan struct {
 	table  *TableInfo
 	schema *Schema
 	rc     *readCtx // nil: frozen rows only (executor tests)
-	it     *rowIter
+	it     rowSource
+	// where, if set, lets Init read through an index instead of the whole
+	// heap (an index scan). The caller still filters every row with it.
+	where sql.Expr
+	alias string
 }
 
 // NewSeqScan scans the frozen (non-transactional) rows of table; alias
@@ -60,7 +66,25 @@ func newTxnSeqScan(rc *readCtx, table *TableInfo, alias string) Executor {
 	for i := range cols {
 		cols[i].Table = alias
 	}
-	return &seqScan{table: table, schema: NewSchema(cols...), rc: rc}
+	return &seqScan{table: table, schema: NewSchema(cols...), rc: rc, alias: alias}
+}
+
+// newTxnScan is newTxnSeqScan that may use an index matching where. It
+// records the same table-level SSI read: the index only narrows which
+// versions are fetched.
+func newTxnScan(rc *readCtx, table *TableInfo, alias string, where sql.Expr) Executor {
+	s := newTxnSeqScan(rc, table, alias).(*seqScan)
+	s.where = where
+	return s
+}
+
+// AccessPath describes how a scan reads its table, for EXPLAIN-style tests
+// and observers: "seq" or "index <name> [lo, hi]".
+func (s *seqScan) AccessPath() string {
+	if r, ok := chooseIndex(s.table, s.alias, s.where); ok {
+		return fmt.Sprintf("index %s [%d, %d]", r.ix.Name, r.lo, r.hi)
+	}
+	return "seq"
 }
 
 func (s *seqScan) Schema() *Schema { return s.schema }
@@ -72,8 +96,9 @@ func (s *seqScan) Init() error {
 		}
 		vis = s.rc.visible
 	}
-	s.it = s.table.rows(vis)
-	return nil
+	it, err := s.table.source(vis, s.alias, s.where)
+	s.it = it
+	return err
 }
 func (s *seqScan) Next() (Tuple, bool, error) {
 	if s.it == nil {

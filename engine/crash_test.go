@@ -342,3 +342,51 @@ func TestPlainOpenRefusesUnrecoveredDir(t *testing.T) {
 		t.Fatal("execution.Open accepted a directory with an unrecovered log")
 	}
 }
+
+// TestIndexRebuiltAfterCrash: an index is derived data rebuilt at every
+// open, so after a crash (with a loser transaction undone by ARIES) a
+// lookup through it returns exactly what a full scan returns.
+func TestIndexRebuiltAfterCrash(t *testing.T) {
+	dir := t.TempDir()
+	db := mustOpen(t, dir)
+	for _, q := range []string{
+		"CREATE TABLE kv (k INT, v INT)",
+		"CREATE INDEX kv_k ON kv (k)",
+		"INSERT INTO kv VALUES (1, 10), (2, 20), (3, 30)",
+		"UPDATE kv SET k = 7 WHERE k = 2",
+		"DELETE FROM kv WHERE k = 3",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	loser := db.Begin() // in flight at the crash: undone by recovery
+	if _, err := loser.Exec("INSERT INTO kv VALUES (9, 90), (1, 11)"); err != nil {
+		t.Fatal(err)
+	}
+	crash(db)
+	db = mustOpen(t, dir)
+	defer db.Close()
+	for q, want := range map[string]string{
+		"SELECT k, v FROM kv WHERE k = 1 ORDER BY v":     "1=10 ",
+		"SELECT k, v FROM kv WHERE k = 7":                "7=20 ",
+		"SELECT k, v FROM kv WHERE k >= 2 ORDER BY k":    "7=20 ",
+		"SELECT k, v FROM kv WHERE k = 9":                "",
+		"SELECT k, v FROM kv WHERE k + 0 > 0 ORDER BY k": "1=10 7=20 ",
+	} {
+		res, err := db.Exec(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		for _, r := range res.Rows {
+			fmt.Fprintf(&b, "%s=%s ", r[0], r[1])
+		}
+		if b.String() != want {
+			t.Errorf("%s: %q, want %q", q, b.String(), want)
+		}
+	}
+	if len(db.Catalog().Indexes()) != 1 {
+		t.Fatal("index definition did not survive the crash")
+	}
+}

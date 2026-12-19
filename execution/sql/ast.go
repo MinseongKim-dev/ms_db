@@ -23,6 +23,13 @@ type CreateTable struct {
 	Columns []ColumnDef
 }
 
+// CreateIndex is CREATE INDEX name ON table (column).
+type CreateIndex struct {
+	Name   string
+	Table  string
+	Column string
+}
+
 // Insert is INSERT INTO table [(cols)] VALUES (...), (...).
 type Insert struct {
 	Table   string
@@ -103,6 +110,7 @@ func (*Update) stmt()      {}
 func (*Delete) stmt()      {}
 func (*TxnStmt) stmt()     {}
 func (*CreateTable) stmt() {}
+func (*CreateIndex) stmt() {}
 func (*Insert) stmt()      {}
 func (*Select) stmt()      {}
 
