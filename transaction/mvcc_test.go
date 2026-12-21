@@ -565,3 +565,132 @@ func TestCommittingTxnNotPruned(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestWaitRetryWaitsForWinner: a transaction that lost a write conflict
+// must not retry before the winner's outcome is visible: not while the
+// winner's commit waits for its fsync, and not while the winner is still
+// active (it returns once the winner aborts).
+func TestWaitRetryWaitsForWinner(t *testing.T) {
+	m, _ := openMgr(t)
+	t.Cleanup(func() { m.Close() }) // after holdSync releases (LIFO)
+	release, entered := holdSync(t)
+
+	returned := func(loser *Txn) chan struct{} {
+		c := make(chan struct{})
+		go func() { m.WaitRetry(loser); close(c) }()
+		return c
+	}
+	blocked := func(c chan struct{}) bool {
+		select {
+		case <-c:
+			return false
+		case <-time.After(100 * time.Millisecond):
+			return true
+		}
+	}
+
+	// Winner committed, waiting for its fsync.
+	w, _ := m.Begin()
+	loser, _ := m.Begin()
+	go m.Commit(w)
+	<-entered
+	if err := m.Claim(loser, w.ID()); !errors.Is(err, ErrSerialization) {
+		t.Fatalf("claim: %v", err)
+	}
+	m.Abort(loser)
+	c := returned(loser)
+	if !blocked(c) {
+		t.Fatal("retry allowed while the winner's commit is invisible")
+	}
+	release()
+	<-c
+	retry, _ := m.Begin()
+	if !m.Visible(retry.Snapshot(), w.ID(), 0) {
+		t.Fatal("retry's snapshot misses the winner")
+	}
+
+	// Winner still active: wait until it ends.
+	w2, _ := m.Begin()
+	loser2, _ := m.Begin()
+	if err := m.Claim(loser2, w2.ID()); !errors.Is(err, ErrSerialization) {
+		t.Fatalf("claim: %v", err)
+	}
+	m.Abort(loser2)
+	c = returned(loser2)
+	if !blocked(c) {
+		t.Fatal("retry allowed while the winner is still active")
+	}
+	m.Abort(w2)
+	<-c
+}
+
+// TestFailPublishesAndWakes: when the log breaks on a path other than a
+// group fsync (here a failed commit-record write), commits whose outcome
+// is now unknown are still published and WaitRetry waiters are woken
+// instead of waiting forever.
+func TestFailPublishesAndWakes(t *testing.T) {
+	m, _ := openMgr(t)
+	t.Cleanup(func() { m.Close() })
+	release, entered := holdSync(t)
+
+	w, _ := m.Begin()
+	loser, _ := m.Begin()
+	other, _ := m.Begin()
+	done := make(chan error, 1)
+	go func() { _, err := m.Commit(w); done <- err }()
+	<-entered
+	m.Claim(loser, w.ID())
+	m.Abort(loser)
+	woke := make(chan struct{})
+	go func() { m.WaitRetry(loser); close(woke) }()
+
+	m.mu.Lock()
+	m.log.Close() // the next write fails
+	m.mu.Unlock()
+	if _, err := m.Commit(other); !errors.Is(err, ErrLogUnavailable) {
+		t.Fatalf("commit on a broken log: %v", err)
+	}
+	select {
+	case <-woke:
+	case <-time.After(time.Second): // well below MaxRetryWait
+		t.Fatal("WaitRetry not woken when the log broke")
+	}
+	if got := m.LastCSN(); got != 1 {
+		t.Fatalf("lastCSN %d: the commit with unknown outcome was not published", got)
+	}
+	release()
+	if err := <-done; err == nil {
+		t.Fatal("commit reported durable although its fsync could not run")
+	}
+}
+
+// TestCloseDuringGroupCommit: Close while a commit waits behind a group
+// fsync. Close's own sync covers the record, so the commit must succeed
+// whichever of the two takes the lock first.
+func TestCloseDuringGroupCommit(t *testing.T) {
+	for i := 0; i < 30; i++ {
+		m, _ := openMgr(t)
+		release, entered := holdSync(t)
+		first, _ := m.Begin()
+		second, _ := m.Begin()
+		go m.Commit(first)
+		<-entered // first's fsync is in flight; second's record comes after it
+		done := make(chan error, 1)
+		go func() { _, err := m.Commit(second); done <- err }()
+		waitFor(t, func() bool {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			return len(m.pending) == 2
+		})
+		closed := make(chan error, 1)
+		go func() { closed <- m.Close() }()
+		release()
+		if err := <-done; err != nil {
+			t.Fatalf("iteration %d: commit failed across Close: %v", i, err)
+		}
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+		syncHook = nil
+	}
+}

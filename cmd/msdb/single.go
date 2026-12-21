@@ -136,7 +136,7 @@ func runBatch(db *execution.DB, stmts []string) ([]*execution.Result, error) {
 		return nil, errors.New("empty transaction")
 	}
 	var err error
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < execution.RetryAttempts; attempt++ {
 		tx := db.Begin()
 		var out []*execution.Result
 		for _, q := range stmts {
@@ -158,6 +158,8 @@ func runBatch(db *execution.DB, stmts []string) ([]*execution.Result, error) {
 		if !errors.Is(err, transaction.ErrSerialization) {
 			return nil, err
 		}
+		tx.WaitBeforeRetry()
+		execution.RetryBackoff(attempt)
 	}
 	return nil, err
 }

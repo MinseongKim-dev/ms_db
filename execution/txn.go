@@ -165,6 +165,17 @@ func (tx *Tx) SetApplyIndex(idx uint64) {
 // a successful Commit). AS OF CSN reads the database as of this commit.
 func (tx *Tx) CSN() transaction.CSN { return tx.csn }
 
+// WaitBeforeRetry blocks, after tx failed with ErrSerialization, until a
+// new transaction would see the commit tx conflicted with; retrying sooner
+// takes the same snapshot and fails the same way. Safe on a nil tx or one
+// that failed for another reason (it returns at once).
+func (tx *Tx) WaitBeforeRetry() {
+	if tx == nil || tx.t == nil {
+		return
+	}
+	tx.db.txm.WaitRetry(tx.t)
+}
+
 // Rollback aborts the transaction. It is a no-op on a transaction an error
 // already aborted.
 func (tx *Tx) Rollback() error {

@@ -31,6 +31,7 @@ func retry(t *testing.T, db *DB, fn func(tx *Tx) error) (aborts int) {
 			t.Errorf("txn failed: %v", err)
 			return aborts
 		}
+		tx.WaitBeforeRetry()
 		aborts++
 	}
 }
@@ -460,5 +461,50 @@ func TestNoMatchUpdateDoesNotConflict(t *testing.T) {
 	}
 	if err := t2.Commit(); err != nil {
 		t.Fatalf("zero-row update failed to commit: %v", err)
+	}
+}
+
+// TestHotRowAutocommitRetriesSucceed: many autocommit updates of one row.
+// The criterion is correctness: every update either commits exactly once
+// (the counter equals the number of successes) or fails with a
+// serialization error and changes nothing. Retries wait for the conflicting
+// transaction and back off with jitter, so almost all succeed; before
+// that, under group commit, 88 of 200 updates failed (table-level SSI
+// conflicts between concurrent writers, retried in lockstep).
+func TestHotRowAutocommitRetriesSucceed(t *testing.T) {
+	db := openDB(t, t.TempDir(), JoinAuto)
+	defer db.Close()
+	exec(t, db, "CREATE TABLE c (id INT, n INT)")
+	exec(t, db, "INSERT INTO c VALUES (1, 0)")
+	const workers, each = 8, 25
+	var ok, failed atomic.Int64
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				_, err := db.Exec("UPDATE c SET n = n + 1 WHERE id = 1")
+				switch {
+				case err == nil:
+					ok.Add(1)
+				case errors.Is(err, transaction.ErrSerialization):
+					failed.Add(1)
+				default:
+					t.Error(err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	t.Logf("%d committed, %d failed after retries", ok.Load(), failed.Load())
+	if got := scalar(t, db, "SELECT n FROM c"); got != fmt.Sprint(ok.Load()) {
+		t.Fatalf("counter %s, but %d updates committed", got, ok.Load())
+	}
+	if got := scalar(t, db, "SELECT COUNT(*) FROM c"); got != "1" {
+		t.Fatalf("%s visible versions of the row", got)
+	}
+	if ok.Load()+failed.Load() != workers*each || ok.Load() == 0 {
+		t.Fatalf("%d committed + %d failed of %d", ok.Load(), failed.Load(), workers*each)
 	}
 }

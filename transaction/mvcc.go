@@ -36,6 +36,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MinseongKim-dev/ms_db/telemetry"
 )
@@ -106,8 +107,17 @@ type Txn struct {
 	// still a potential pivot: dropping the fact lets the read-only anomaly
 	// (Fekete et al.) through. PostgreSQL keeps the same flag.
 	outToCommitted bool
-	applyIdx       uint64          // replicated-log index this txn applies (0: none)
-	wrote          map[string]bool // tables written
+	applyIdx       uint64 // replicated-log index this txn applies (0: none)
+	// retryAfter is set when t fails with ErrSerialization: a retry must
+	// not start before lastCSN reaches it, or its snapshot would miss the
+	// commit it conflicted with and fail the same way (see WaitRetry).
+	retryAfter CSN
+	// waitFor are the transactions t lost to (the write-conflict winner,
+	// or the other members of an SSI dangerous structure): a retry waits
+	// until each has committed and become visible, or aborted, so its new
+	// snapshot no longer overlaps them.
+	waitFor []TxnID
+	wrote   map[string]bool // tables written
 }
 
 func (t *Txn) ID() TxnID          { return t.id }
@@ -312,7 +322,7 @@ func (m *Manager) appendRecord(rec string) error {
 	}
 	if err != nil {
 		m.log.Truncate(m.logSize) // best effort; broken stays set regardless
-		m.broken = fmt.Errorf("%w: %v", ErrLogUnavailable, err)
+		m.fail(fmt.Errorf("%w: %v", ErrLogUnavailable, err))
 		return m.broken
 	}
 	m.logSize += int64(n)
@@ -329,12 +339,77 @@ func (m *Manager) Close() error {
 	for m.syncing {
 		m.cond.Wait()
 	}
+	// Committers may still be waiting for a group fsync. This sync covers
+	// every record written so far, so publish them as a group sync would;
+	// the broadcast lets them return success instead of finding no log.
 	err := m.log.Sync()
+	if err == nil {
+		m.synced = m.logSize
+		m.publish(m.synced)
+	} else if m.broken == nil {
+		m.fail(fmt.Errorf("%w: sync: %v", ErrLogUnavailable, err))
+	}
 	if cerr := m.log.Close(); err == nil {
 		err = cerr
 	}
 	m.log = nil
+	m.cond.Broadcast()
 	return err
+}
+
+// fail poisons the manager after a log write or fsync failed. The outcome
+// of every commit whose record is not known durable is now unknown (after
+// a crash the record may or may not be there), so they are all published:
+// lastCSN keeps covering every commit decided in memory, and nobody waiting
+// for visibility (WaitRetry) waits forever. The manager then refuses all
+// further work, and the next Open reads the log as it is. Caller holds mu.
+func (m *Manager) fail(err error) {
+	if m.broken == nil {
+		m.broken = err
+	}
+	m.publish(math.MaxInt64)
+	m.cond.Broadcast()
+}
+
+// MaxRetryWait caps how long WaitRetry waits for a conflicting transaction
+// that is still open (an idle session's BEGIN may never finish).
+const MaxRetryWait = 2 * time.Second
+
+// WaitRetry blocks until a retry of t, which failed with ErrSerialization,
+// can see the outcome of the transaction it conflicted with: that one has
+// committed and become visible (lastCSN reached it) or aborted. It also
+// returns when the manager cannot make progress or after MaxRetryWait.
+//
+// Retrying sooner is futile: the new snapshot would be the same, so the
+// retry fails the same way, and under group commit an immediate retry loop
+// burns all its attempts within one fsync. t has already aborted and holds
+// nothing, so waiting cannot deadlock.
+func (m *Manager) WaitRetry(t *Txn) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	deadline := time.Now().Add(MaxRetryWait)
+	timer := time.AfterFunc(MaxRetryWait, func() {
+		m.mu.Lock()
+		m.cond.Broadcast()
+		m.mu.Unlock()
+	})
+	defer timer.Stop()
+	for m.broken == nil && m.log != nil && time.Now().Before(deadline) {
+		target := t.retryAfter
+		pending := false
+		for _, id := range t.waitFor {
+			st, ok := m.status[id]
+			if ok && st.state == Active {
+				pending = true
+			} else if ok && st.state == Committed && st.csn > target {
+				target = st.csn
+			}
+		}
+		if !pending && m.lastCSN >= target {
+			return
+		}
+		m.cond.Wait()
+	}
 }
 
 // Begin starts a transaction whose snapshot is everything committed so far.
@@ -360,7 +435,7 @@ func (m *Manager) Begin() (*Txn, error) {
 		// reach a row: after a power loss a reused ID would make an aborted
 		// version look like the new transaction's own write.
 		if err := m.log.Sync(); err != nil {
-			m.broken = fmt.Errorf("%w: sync: %v", ErrLogUnavailable, err)
+			m.fail(fmt.Errorf("%w: sync: %v", ErrLogUnavailable, err))
 			return nil, m.broken
 		}
 		m.reserved = next
@@ -463,6 +538,12 @@ func (m *Manager) Claim(t *Txn, cur TxnID) error {
 		return nil
 	} else if !ok {
 		return nil // unknown: never committed before a restart, so aborted
+	} else if st.state == Committed {
+		t.retryAfter = st.csn // visible to a retry once published
+	} else {
+		// Still active (typically flushing the WAL before its commit
+		// record): a retry waits until it ends.
+		t.waitFor = []TxnID{cur}
 	}
 	return fmt.Errorf("%w: row updated concurrently by transaction %d", ErrSerialization, cur)
 }
@@ -541,10 +622,37 @@ func (m *Manager) addEdge(from, to, caller *Txn) error {
 	from.out[to] = true
 	to.in[from] = true
 	if live(from.in) || hasOut(to) {
+		// A retry should not overlap the members of this structure again:
+		// it waits for them to finish (and for every commit decided so
+		// far to become visible).
+		caller.retryAfter = m.nextCSN
+		caller.waitFor = partners(caller, from, to, from.in, to.out)
 		m.abortLocked(caller)
 		return fmt.Errorf("%w: read/write dependency cycle", ErrSerialization)
 	}
 	return nil
+}
+
+// partners lists the IDs of the transactions given (singly or as edge
+// sets), other than self and aborted ones. Caller holds m.mu.
+func partners(self *Txn, groups ...any) []TxnID {
+	var out []TxnID
+	add := func(t *Txn) {
+		if t != self && t.state != Aborted {
+			out = append(out, t.id)
+		}
+	}
+	for _, g := range groups {
+		switch g := g.(type) {
+		case *Txn:
+			add(g)
+		case map[*Txn]bool:
+			for t := range g {
+				add(t)
+			}
+		}
+	}
+	return out
 }
 
 // hasOut reports whether t has a live out-edge, including one to a
@@ -572,6 +680,8 @@ func (m *Manager) Commit(t *Txn) (CSN, error) {
 		return 0, ErrNotActive
 	}
 	if live(t.in) && hasOut(t) {
+		t.retryAfter = m.nextCSN
+		t.waitFor = partners(t, t.in, t.out)
 		m.abortLocked(t)
 		return 0, fmt.Errorf("%w: read/write dependency cycle at commit", ErrSerialization)
 	}
@@ -597,7 +707,7 @@ func (m *Manager) Commit(t *Txn) (CSN, error) {
 	m.commits++
 	m.tel.Emit(telemetry.TxnCommit, 0, int64(csn))
 
-	for m.synced < end && m.broken == nil {
+	for m.synced < end && m.broken == nil && m.log != nil {
 		if m.syncing {
 			m.cond.Wait() // the fsync in flight may cover our record
 			continue
@@ -628,12 +738,7 @@ func (m *Manager) groupSync() {
 	m.syncing = false
 	defer m.cond.Broadcast()
 	if err != nil {
-		m.broken = fmt.Errorf("%w: sync: %v", ErrLogUnavailable, err)
-		// The outcome of every unsynced commit is unknown now. Publish
-		// them anyway (as a single-threaded commit always did) so that
-		// lastCSN still covers every in-memory commit; the manager refuses
-		// all further work, and the next Open reads the log as it is.
-		m.publish(math.MaxInt64)
+		m.fail(fmt.Errorf("%w: sync: %v", ErrLogUnavailable, err))
 		return
 	}
 	m.synced = target
@@ -682,6 +787,7 @@ func (m *Manager) abortLocked(t *Txn) {
 	delete(m.active, t)
 	m.forget(t)
 	m.prune()
+	m.cond.Broadcast() // WaitRetry may wait for t to end
 }
 
 // prune forgets committed transactions that no active transaction overlaps:

@@ -3,8 +3,10 @@ package execution
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/MinseongKim-dev/ms_db/execution/sql"
 	"github.com/MinseongKim-dev/ms_db/storage"
@@ -189,36 +191,59 @@ func (db *DB) Exec(query string) (*Result, error) {
 	// before reporting the conflict.
 	var res *Result
 	var err error
-	for attempt := 0; attempt < 5; attempt++ {
-		res, err = db.execOnce(query)
+	for attempt := 0; attempt < RetryAttempts; attempt++ {
+		var tx *Tx
+		res, tx, err = db.execOnce(query)
 		if !errors.Is(err, transaction.ErrSerialization) {
 			return res, err
 		}
+		tx.WaitBeforeRetry()
+		RetryBackoff(attempt)
 	}
 	return res, err
 }
 
-func (db *DB) execOnce(query string) (*Result, error) {
+// RetryAttempts is how many times an autocommit statement runs before its
+// serialization failure is reported.
+const RetryAttempts = 10
+
+// RetryBackoff sleeps before retry number attempt+1: exponential with full
+// jitter (a random time up to 0.5ms * 2^attempt, capped at 50ms). Waiting
+// for the conflicting transaction (WaitBeforeRetry) makes a retry see its
+// outcome; the jitter then spreads competing retries apart, since with
+// table-level SSI reads any two concurrent writers of a table conflict and
+// retries that restart in lockstep collide again.
+func RetryBackoff(attempt int) {
+	d := 500 * time.Microsecond << min(attempt, 7)
+	if d > 50*time.Millisecond {
+		d = 50 * time.Millisecond
+	}
+	time.Sleep(time.Duration(rand.Int63n(int64(d)) + 1))
+}
+
+// execOnce runs query once; tx is the transaction it used (nil for AS OF).
+func (db *DB) execOnce(query string) (*Result, *Tx, error) {
 	if st, err := sql.Parse(query); err == nil {
 		if sel, ok := st.(*sql.Select); ok && sel.AsOf != nil {
 			snap, err := db.txm.SnapshotAt(transaction.CSN(*sel.AsOf))
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
-			return db.runSelect(&readCtx{m: db.txm, snap: snap}, sel)
+			res, err := db.runSelect(&readCtx{m: db.txm, snap: snap}, sel)
+			return res, nil, err
 		}
 	}
 	tx := db.Begin()
 	res, err := tx.Exec(query)
 	if err != nil {
 		tx.Rollback()
-		return nil, err
+		return nil, tx, err
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, tx, err
 	}
 	res.CommitCSN = tx.CSN()
-	return res, nil
+	return res, tx, nil
 }
 
 func (db *DB) createTable(s *sql.CreateTable) (*Result, error) {
