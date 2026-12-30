@@ -12,6 +12,7 @@ import (
 	"github.com/MinseongKim-dev/ms_db/storage"
 	"github.com/MinseongKim-dev/ms_db/telemetry"
 	"github.com/MinseongKim-dev/ms_db/transaction"
+	"github.com/MinseongKim-dev/ms_db/vfs"
 )
 
 // JoinAlgorithm selects how the planner executes an equi-join.
@@ -39,6 +40,11 @@ type Options struct {
 	// commit record is written. The engine package supplies it after
 	// running crash recovery. nil: no write-ahead logging.
 	WAL WAL
+
+	// FS holds the table files and the transaction status log; nil is the
+	// real file system. Tests pass a vfs.FaultFS to inject I/O failures
+	// (engine.Open also puts the write-ahead log on it).
+	FS vfs.FS
 }
 
 // WAL is the write-ahead log as execution needs it.
@@ -73,7 +79,7 @@ type DB struct {
 func Open(dir string, opts *Options) (*DB, error) {
 	o := Options{PoolSize: 64, BlockSize: 128}
 	if opts != nil {
-		o.Join, o.WAL, o.IndexFanout = opts.Join, opts.WAL, opts.IndexFanout
+		o.Join, o.WAL, o.IndexFanout, o.FS = opts.Join, opts.WAL, opts.IndexFanout, opts.FS
 		if opts.PoolSize > 0 {
 			o.PoolSize = opts.PoolSize
 		}
@@ -90,15 +96,19 @@ func Open(dir string, opts *Options) (*DB, error) {
 		// pages. Only engine.Open (which recovers first) may open this.
 		return nil, fmt.Errorf("execution: %s has a write-ahead log to recover; open it with engine.Open", dir)
 	}
-	cat, err := openCatalog(dir, o.PoolSize, logger, o.IndexFanout)
+	cat, err := openCatalog(dir, o.PoolSize, logger, o.IndexFanout, o.FS)
 	if err != nil {
 		return nil, err
 	}
-	txm, err := transaction.Open(filepath.Join(dir, "TXNLOG"))
+	txm, err := transaction.OpenFS(o.FS, filepath.Join(dir, "TXNLOG"))
 	if err != nil {
 		cat.Close()
 		return nil, err
 	}
+	// A failed write or fsync of a table file stops every later commit:
+	// the page may or may not be on disk now, and only recovery after a
+	// restart knows.
+	cat.SetOnIOFail(txm.Stop)
 	return &DB{cat: cat, txm: txm, wal: o.WAL, opts: o}, nil
 }
 

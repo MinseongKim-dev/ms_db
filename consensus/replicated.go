@@ -396,6 +396,7 @@ func decodeSummary(s string, n int) (*Reply, error) {
 func environmental(err error) bool {
 	var pathErr *fs.PathError
 	return err != nil && (errors.Is(err, transaction.ErrLogUnavailable) ||
+		errors.Is(err, transaction.ErrStopped) ||
 		errors.Is(err, execution.ErrDurability) ||
 		errors.Is(err, storage.ErrChecksumMismatch) ||
 		errors.Is(err, storage.ErrCorruptTableHeap) ||

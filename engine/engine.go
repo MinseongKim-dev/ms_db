@@ -17,6 +17,7 @@ import (
 	"github.com/MinseongKim-dev/ms_db/recovery"
 	"github.com/MinseongKim-dev/ms_db/telemetry"
 	"github.com/MinseongKim-dev/ms_db/transaction"
+	"github.com/MinseongKim-dev/ms_db/vfs"
 )
 
 // DB is an execution.DB with write-ahead logging and crash recovery.
@@ -51,11 +52,15 @@ func Open(dir string, opts *execution.Options) (*DB, error) {
 	if err := execution.CheckFormat(dir); err != nil {
 		return fail(err)
 	}
-	wal, err := recovery.OpenWAL(filepath.Join(dir, "WAL"))
+	var fs vfs.FS
+	if opts != nil {
+		fs = opts.FS
+	}
+	wal, err := recovery.OpenWALFS(fs, filepath.Join(dir, "WAL"))
 	if err != nil {
 		return fail(err)
 	}
-	status, err := transaction.Open(filepath.Join(dir, "TXNLOG"))
+	status, err := transaction.OpenFS(fs, filepath.Join(dir, "TXNLOG"))
 	if err != nil {
 		wal.Close()
 		return fail(err)
@@ -143,7 +148,9 @@ func (d *DB) checkpointer() {
 			return
 		case <-tick.C:
 			if n := d.ckptBytes.Load(); n > 0 && d.wal.Size() > n {
-				d.Checkpoint() // a failure leaves the log as it was; retried next tick
+				// A failure stops all commits (the log or a table file
+				// is poisoned); retrying next tick fails the same way.
+				d.Checkpoint()
 			}
 		}
 	}

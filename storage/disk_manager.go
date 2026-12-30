@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"sync"
+
+	"github.com/MinseongKim-dev/ms_db/vfs"
 )
 
 var (
@@ -25,16 +27,33 @@ var (
 //
 // Page i lives at file offset i*PageSize. Pages are never freed, so page IDs
 // are allocated by appending and are unique for the lifetime of the file.
+//
+// Fail-stop: once a write or fsync fails, every later write and fsync
+// returns that error. After a failed fsync the kernel may have dropped the
+// dirty pages and marked them clean, so the next fsync can succeed without
+// writing them ("fsyncgate"); a success then would let a checkpoint empty
+// the log while the pages it covers are not on disk. onFail, if set, hears
+// of the first failure (the execution layer stops all commits).
 type DiskManager struct {
-	file *os.File
+	file vfs.File
 
 	mu       sync.Mutex // guards numPages
 	numPages uint32
+
+	failMu sync.Mutex // guards failed and onFail
+	failed error      // first failed write or fsync; sticky
+	onFail func(error)
 }
 
 // OpenDiskManager opens or creates the database file at path.
 func OpenDiskManager(path string) (*DiskManager, error) {
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	return OpenDiskManagerFS(vfs.OS, path)
+}
+
+// OpenDiskManagerFS is OpenDiskManager on fs (tests inject failures with
+// vfs.FaultFS).
+func OpenDiskManagerFS(fs vfs.FS, path string) (*DiskManager, error) {
+	f, err := vfs.Or(fs).OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +134,50 @@ func (dm *DiskManager) ReadPage(id PageID, buf []byte) error {
 }
 
 // Sync flushes the file to stable storage.
-func (dm *DiskManager) Sync() error { return dm.file.Sync() }
+func (dm *DiskManager) Sync() error {
+	if err := dm.failure(); err != nil {
+		return err
+	}
+	return dm.check(dm.file.Sync())
+}
+
+// SetOnFail sets the function told (once) about the first failed write or
+// fsync. If the file has already failed, fn is called at once.
+func (dm *DiskManager) SetOnFail(fn func(error)) {
+	dm.failMu.Lock()
+	dm.onFail = fn
+	failed := dm.failed
+	dm.failMu.Unlock()
+	if failed != nil && fn != nil {
+		fn(failed)
+	}
+}
+
+// failure is the sticky error of an earlier failed write or fsync.
+func (dm *DiskManager) failure() error {
+	dm.failMu.Lock()
+	defer dm.failMu.Unlock()
+	return dm.failed
+}
+
+// check records err, if any, as the file's sticky failure and tells onFail
+// the first time. It returns err.
+func (dm *DiskManager) check(err error) error {
+	if err == nil {
+		return nil
+	}
+	dm.failMu.Lock()
+	first := dm.failed == nil
+	if first {
+		dm.failed = fmt.Errorf("storage: %w", err)
+	}
+	fn := dm.onFail
+	dm.failMu.Unlock()
+	if first && fn != nil {
+		fn(err)
+	}
+	return err
+}
 
 // Close closes the underlying file.
 func (dm *DiskManager) Close() error {
@@ -136,6 +198,9 @@ func (dm *DiskManager) writeRaw(id PageID, data []byte) error {
 	raw := make([]byte, PageSize)
 	copy(raw[ChecksumSize:], data)
 	binary.LittleEndian.PutUint32(raw[:ChecksumSize], crc32.ChecksumIEEE(raw[ChecksumSize:]))
+	if err := dm.failure(); err != nil {
+		return err
+	}
 	_, err := dm.file.WriteAt(raw, int64(id)*PageSize)
-	return err
+	return dm.check(err)
 }

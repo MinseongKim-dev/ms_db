@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/MinseongKim-dev/ms_db/vfs"
 )
 
 // Phase 1 completion criterion (DiskManager):
@@ -322,5 +324,40 @@ func TestTornWriteTruncatedPage(t *testing.T) {
 	err := corruptAndReopen(t, func(f *os.File) { f.Truncate(PageSize / 2) })
 	if !errors.Is(err, ErrChecksumMismatch) {
 		t.Fatalf("got %v, want ErrChecksumMismatch", err)
+	}
+}
+
+// After a failed fsync the next one must not report success: the kernel
+// may have dropped the pages the first one failed on (fsyncgate), and a
+// success would let a checkpoint empty the log over them.
+func TestDiskManagerFailStop(t *testing.T) {
+	fs := vfs.NewFaultFS()
+	dm, err := OpenDiskManagerFS(fs, filepath.Join(t.TempDir(), "t.tbl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dm.Close()
+	id, err := dm.AllocatePage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var told []error
+	dm.SetOnFail(func(err error) { told = append(told, err) })
+	fs.Inject(&vfs.Rule{Op: vfs.OpSync, Times: 1})
+	if err := dm.Sync(); err == nil {
+		t.Fatal("injected fsync failure not reported")
+	}
+	if err := dm.Sync(); err == nil {
+		t.Fatal("second fsync succeeded after a failed one")
+	}
+	if err := dm.WritePage(id, make([]byte, PageDataSize)); err == nil {
+		t.Fatal("write succeeded after a failed fsync")
+	}
+	buf := make([]byte, PageDataSize)
+	if err := dm.ReadPage(id, buf); err != nil {
+		t.Fatalf("reads must keep working: %v", err)
+	}
+	if len(told) != 1 {
+		t.Fatalf("onFail called %d times, want 1", len(told))
 	}
 }

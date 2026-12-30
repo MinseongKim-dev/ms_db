@@ -62,7 +62,7 @@ func Recover(dir string, w *WAL, committed func(txn uint64) bool) (*Report, erro
 		if name == "" || filepath.Base(name) != name {
 			return nil, fmt.Errorf("recovery: bad file name %q in log", name)
 		}
-		dm, err := storage.OpenDiskManager(filepath.Join(dir, name))
+		dm, err := storage.OpenDiskManagerFS(w.fs, filepath.Join(dir, name))
 		if err != nil {
 			return nil, err
 		}

@@ -21,6 +21,7 @@ import (
 
 	"github.com/MinseongKim-dev/ms_db/storage"
 	"github.com/MinseongKim-dev/ms_db/telemetry"
+	"github.com/MinseongKim-dev/ms_db/vfs"
 )
 
 // Record types in the log.
@@ -67,7 +68,8 @@ type WAL struct {
 	mu       sync.Mutex
 	cond     *sync.Cond // on mu: a flush finished
 	path     string
-	f        *os.File
+	fs       vfs.FS // also opens the heap files during Recover
+	f        vfs.File
 	base     storage.LSN
 	durable  int64  // bytes of records on disk after the header
 	inflight int64  // bytes being written by the flush in flight
@@ -91,11 +93,18 @@ var flushHook func()
 // left by a crash in the middle of a write, is cut off: it was never
 // flushed, so nothing depends on it.
 func OpenWAL(path string) (*WAL, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	return OpenWALFS(vfs.OS, path)
+}
+
+// OpenWALFS is OpenWAL on fs (tests inject failures with vfs.FaultFS).
+// Recover opens the heap files on the same fs.
+func OpenWALFS(fs vfs.FS, path string) (*WAL, error) {
+	fs = vfs.Or(fs)
+	f, err := fs.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	w := &WAL{path: path, f: f, lastLSN: map[uint64]storage.LSN{}, imaged: map[string]bool{}}
+	w := &WAL{path: path, fs: fs, f: f, lastLSN: map[uint64]storage.LSN{}, imaged: map[string]bool{}}
 	w.cond = sync.NewCond(&w.mu)
 	fail := func(err error) (*WAL, error) { f.Close(); return nil, err }
 
@@ -397,15 +406,32 @@ func (w *WAL) Entries() ([]Entry, error) {
 // or the new empty one with the new base, never old records under a new
 // base (their LSNs would then exceed page LSNs already on disk and redo
 // would replay changes twice).
+//
+// A failure poisons the log like a failed flush: nothing more can be
+// appended, so no transaction can commit. After a failed rename or
+// directory fsync it is not even known which file the path names on disk,
+// and appending to the old file, which the rename may already have
+// unlinked, would acknowledge commits whose records no restart could find.
 func (w *WAL) Checkpoint() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := w.flushLocked(); err != nil {
 		return err
 	}
+	if err := w.checkpointLocked(); err != nil {
+		w.failed = fmt.Errorf("recovery: WAL checkpoint failed: %w", err)
+		w.cond.Broadcast()
+		return w.failed
+	}
+	return nil
+}
+
+// checkpointLocked switches to a new empty log. Caller holds mu, and the
+// buffer is flushed.
+func (w *WAL) checkpointLocked() error {
 	base := w.lsnAt(w.durable)
 	tmp := w.path + ".tmp"
-	nf, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o644)
+	nf, err := w.fs.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o644)
 	if err != nil {
 		return err
 	}
@@ -420,11 +446,11 @@ func (w *WAL) Checkpoint() error {
 		nf.Close()
 		return err
 	}
-	if err := os.Rename(tmp, w.path); err != nil {
+	if err := w.fs.Rename(tmp, w.path); err != nil {
 		nf.Close()
 		return err
 	}
-	if err := syncDir(filepath.Dir(w.path)); err != nil {
+	if err := w.fs.SyncDir(filepath.Dir(w.path)); err != nil {
 		nf.Close()
 		return err
 	}
@@ -437,15 +463,6 @@ func (w *WAL) Checkpoint() error {
 	w.lastLSN = map[uint64]storage.LSN{}
 	w.imaged = map[string]bool{}
 	return nil
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
 }
 
 // Close flushes and closes the log.

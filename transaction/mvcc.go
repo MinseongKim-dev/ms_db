@@ -39,6 +39,7 @@ import (
 	"time"
 
 	"github.com/MinseongKim-dev/ms_db/telemetry"
+	"github.com/MinseongKim-dev/ms_db/vfs"
 )
 
 var (
@@ -53,6 +54,10 @@ var (
 	// failed: nothing can begin or commit, since its outcome could not be
 	// made to survive a restart.
 	ErrLogUnavailable = errors.New("transaction: status log unavailable")
+	// ErrStopped means a write or fsync of one of the database's durable
+	// files failed (see Manager.Stop): nothing can begin or commit until
+	// the database is reopened and recovered.
+	ErrStopped = errors.New("transaction: stopped after a failed write or fsync")
 )
 
 // TxnID identifies a transaction. IDs are never reused, even across
@@ -176,7 +181,7 @@ type Manager struct {
 	readers map[string]map[*Txn]bool // table -> txns that read it
 	writers map[string]map[*Txn]bool // table -> txns that wrote it
 
-	log     *os.File // nil once closed
+	log     vfs.File // nil once closed
 	logSize int64    // bytes of complete records
 	broken  error    // set when a log write failed; refuses Begin/Commit
 
@@ -227,7 +232,12 @@ type pendingCommit struct {
 const reserveBlock = 1024
 
 // Open loads (or creates) the status log at path.
-func Open(path string) (*Manager, error) {
+func Open(path string) (*Manager, error) { return OpenFS(vfs.OS, path) }
+
+// OpenFS is Open with the log written through fs (tests inject failures
+// with vfs.FaultFS). Loading reads the file directly: FaultFS keeps real
+// files current.
+func OpenFS(fs vfs.FS, path string) (*Manager, error) {
 	m := &Manager{
 		nextID:  1,
 		status:  map[TxnID]status{},
@@ -238,7 +248,7 @@ func Open(path string) (*Manager, error) {
 	if err := m.load(path); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := vfs.Or(fs).OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
@@ -369,6 +379,18 @@ func (m *Manager) fail(err error) {
 	}
 	m.publish(math.MaxInt64)
 	m.cond.Broadcast()
+}
+
+// Stop poisons the manager because a write or fsync of another durable
+// file failed (a table file, the write-ahead log): from now on nothing can
+// begin or commit, exactly as if the status log itself had failed. What the
+// failed write held may or may not reach the disk, so only a restart, which
+// runs recovery from what is really there, can go on safely. A commit
+// waiting for its group fsync returns an error (its outcome is unknown).
+func (m *Manager) Stop(cause error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.fail(fmt.Errorf("%w: %w", ErrStopped, cause))
 }
 
 // MaxRetryWait caps how long WaitRetry waits for a conflicting transaction

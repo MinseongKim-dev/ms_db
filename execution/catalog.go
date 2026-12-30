@@ -11,10 +11,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/MinseongKim-dev/ms_db/execution/sql"
 	"github.com/MinseongKim-dev/ms_db/storage"
 	"github.com/MinseongKim-dev/ms_db/transaction"
+	"github.com/MinseongKim-dev/ms_db/vfs"
 )
 
 // TableInfo is one table: its schema and the heap holding its rows.
@@ -188,10 +190,14 @@ type Catalog struct {
 	log         storage.Logger // nil: no write-ahead logging
 	dir         string
 	poolSize    int
-	indexFanout int // B+Tree keys per node for indexes; 0: page-sized
-	meta        *TableInfo
-	tables      map[string]*TableInfo
-	indexes     map[string]*Index
+	indexFanout int    // B+Tree keys per node for indexes; 0: page-sized
+	fs          vfs.FS // heap files (index files are derived and stay on the OS)
+	// onIOFail hears of the first failed write or fsync of any heap file
+	// (DB.Open points it at the transaction manager's Stop).
+	onIOFail atomic.Pointer[func(error)]
+	meta     *TableInfo
+	tables   map[string]*TableInfo
+	indexes  map[string]*Index
 }
 
 var (
@@ -262,14 +268,14 @@ func OpenCatalog(dir string, poolSize int) (*Catalog, error) {
 
 // OpenCatalogLogged is OpenCatalog with every heap logging to l.
 func OpenCatalogLogged(dir string, poolSize int, l storage.Logger) (*Catalog, error) {
-	return openCatalog(dir, poolSize, l, 0)
+	return openCatalog(dir, poolSize, l, 0, nil)
 }
 
-func openCatalog(dir string, poolSize int, l storage.Logger, indexFanout int) (*Catalog, error) {
+func openCatalog(dir string, poolSize int, l storage.Logger, indexFanout int, fs vfs.FS) (*Catalog, error) {
 	if err := CheckFormat(dir); err != nil {
 		return nil, err
 	}
-	c := &Catalog{dir: dir, poolSize: poolSize, log: l, indexFanout: indexFanout,
+	c := &Catalog{dir: dir, poolSize: poolSize, log: l, indexFanout: indexFanout, fs: vfs.Or(fs),
 		tables: map[string]*TableInfo{}, indexes: map[string]*Index{}}
 	meta, err := c.openHeap("catalog.db", "catalog", metaSchema)
 	if err != nil {
@@ -321,10 +327,11 @@ func openCatalog(dir string, poolSize int, l storage.Logger, indexFanout int) (*
 }
 
 func (c *Catalog) openHeap(file, name string, s *Schema) (*TableInfo, error) {
-	dm, err := storage.OpenDiskManager(filepath.Join(c.dir, file))
+	dm, err := storage.OpenDiskManagerFS(c.fs, filepath.Join(c.dir, file))
 	if err != nil {
 		return nil, err
 	}
+	dm.SetOnFail(c.ioFailed)
 	bp := storage.NewBufferPool(dm, c.poolSize)
 	heap, err := storage.OpenTableHeapLogged(bp, c.log, file)
 	if err != nil {
@@ -332,6 +339,16 @@ func (c *Catalog) openHeap(file, name string, s *Schema) (*TableInfo, error) {
 		return nil, err
 	}
 	return &TableInfo{Name: name, Schema: s, Heap: heap, dm: dm, bp: bp}, nil
+}
+
+// SetOnIOFail sets the function told about a failed write or fsync of a
+// heap file.
+func (c *Catalog) SetOnIOFail(fn func(error)) { c.onIOFail.Store(&fn) }
+
+func (c *Catalog) ioFailed(err error) {
+	if fn := c.onIOFail.Load(); fn != nil && *fn != nil {
+		(*fn)(err)
+	}
 }
 
 func (c *Catalog) openTable(name string, cols []Column) (*TableInfo, error) {
