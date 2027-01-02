@@ -31,13 +31,14 @@ func main() {
 	dataDir := flag.String("data", "", "data directory (single-node or cluster mode)")
 	repl := flag.Bool("repl", false, "also read SQL from stdin (single-node mode)")
 	watch := flag.String("watch", "", "Studio: comma-separated HTTP addresses of cluster nodes to show")
+	join := flag.Bool("join", false, "cluster mode: start outside the cluster and wait to be added via /membership")
 	flag.Parse()
 
 	if *clusterPeers != "" {
 		if *dataDir == "" {
 			log.Fatal("--data is required in cluster mode")
 		}
-		if err := runCluster(*clusterID, *clusterPeers, *httpAddr, *dataDir); err != nil {
+		if err := runCluster(*clusterID, *clusterPeers, *httpAddr, *dataDir, *join); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -52,6 +53,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: msdb --studio [--addr host:port] [--data DIR] [--watch host:port,...] [--pool N] [--leaf N]")
 		fmt.Fprintln(os.Stderr, "       msdb --data DIR [--http host:port] [--repl]")
 		fmt.Fprintln(os.Stderr, "       msdb --cluster a,b,c --cluster-id N --http host:port --data DIR")
+		fmt.Fprintln(os.Stderr, "       msdb --cluster a,b,c,d --cluster-id 3 --join --http host:port --data DIR")
 		os.Exit(2)
 	}
 

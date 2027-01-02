@@ -12,16 +12,24 @@ import (
 type sqlCluster struct {
 	t     *testing.T
 	net   *Network
+	base  string
 	dirs  []string
 	ps    []*MemoryPersister
 	nodes []*Replicated
+	boot  []Config
+	opts  *ReplicatedOptions
 }
 
 func newSQLCluster(t *testing.T, n int) *sqlCluster {
+	return newSQLClusterOpts(t, n, nil)
+}
+
+func newSQLClusterOpts(t *testing.T, n int, opts *ReplicatedOptions) *sqlCluster {
 	base := t.TempDir()
-	c := &sqlCluster{t: t, net: NewNetwork(), nodes: make([]*Replicated, n), ps: make([]*MemoryPersister, n)}
+	c := &sqlCluster{t: t, net: NewNetwork(), base: base, nodes: make([]*Replicated, n), ps: make([]*MemoryPersister, n), opts: opts}
 	for i := 0; i < n; i++ {
 		c.dirs = append(c.dirs, filepath.Join(base, fmt.Sprint("node", i)))
+		c.boot = append(c.boot, Bootstrap(n))
 		c.ps[i] = &MemoryPersister{}
 		c.start(i)
 		c.net.Connect(i, true)
@@ -37,7 +45,7 @@ func newSQLCluster(t *testing.T, n int) *sqlCluster {
 }
 
 func (c *sqlCluster) start(i int) {
-	r, err := NewReplicated(i, len(c.nodes), c.net.End(i), c.ps[i], c.dirs[i])
+	r, err := NewReplicatedNode(i, c.boot[i], c.net.End(i), c.ps[i], c.dirs[i], c.opts)
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -313,5 +321,30 @@ func TestExactlyOnceAndBatches(t *testing.T) {
 	}
 	if _, err := c.batch("c1", 5, "BEGIN", "INSERT INTO kv VALUES (5, 5)"); err == nil {
 		t.Fatal("BEGIN inside a request accepted")
+	}
+}
+
+// DDL is not transactional in the engine, so a request may not mix it with
+// other statements: [CREATE TABLE, failing INSERT] would otherwise leave
+// the table behind while the rest rolled back, without recording the
+// entry's index. The request is refused before anything runs.
+func TestReplicatedDDLOnlyAlone(t *testing.T) {
+	c := newSQLCluster(t, 1)
+	c.exec("CREATE TABLE kv (k INT, v INT)")
+	r := c.nodes[0]
+	_, err := r.ExecBatch("", 0, []string{"CREATE TABLE t2 (a INT)", "INSERT INTO t2 VALUES ('x')"})
+	if err == nil {
+		t.Fatal("mixed DDL batch accepted")
+	}
+	if _, err := r.Local().Query("SELECT COUNT(*) FROM t2"); err == nil {
+		t.Error("table from the refused batch exists")
+	}
+	if _, err := r.ExecBatch("", 0, []string{"INSERT INTO kv VALUES (1, 1)", "CREATE INDEX kv_k ON kv (k)"}); err == nil {
+		t.Error("CREATE INDEX mixed into a batch accepted")
+	}
+	// Alone, DDL still works, and so do batches without it.
+	c.exec("CREATE TABLE t2 (a INT)")
+	if _, err := r.ExecBatch("", 0, []string{"INSERT INTO t2 VALUES (1)", "INSERT INTO t2 VALUES (2)"}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -380,16 +380,16 @@ func TestRPCTransport(t *testing.T) {
 // still overwrite it. It commits only once an entry of its own term is
 // replicated on a majority, which commits the earlier one indirectly.
 func TestFigure8CommitRule(t *testing.T) {
-	rf := &Raft{me: 0, n: 5, role: leader, term: 4}
+	rf := &Raft{me: 0, role: leader, term: 4, config: Bootstrap(5), configIndex: 0}
 	rf.applyCond = sync.NewCond(&rf.mu)
 	rf.log = []Entry{{Term: 0}, {Term: 1}, {Term: 2}}
-	rf.matchIndex = []int{2, 2, 2, 1, 1} // a majority stores the term-2 entry
+	rf.matchIndex = map[int]int{0: 2, 1: 2, 2: 2, 3: 1, 4: 1} // a majority stores the term-2 entry
 	rf.advanceCommit()
 	if rf.commitIndex == 2 {
 		t.Fatal("leader of term 4 committed a term-2 entry by counting replicas (Figure 8)")
 	}
 	rf.log = append(rf.log, Entry{Term: 4})
-	rf.matchIndex = []int{3, 3, 3, 1, 1}
+	rf.matchIndex = map[int]int{0: 3, 1: 3, 2: 3, 3: 1, 4: 1}
 	rf.advanceCommit()
 	if rf.commitIndex != 3 {
 		t.Fatalf("commitIndex = %d, want 3 once a term-4 entry is on a majority", rf.commitIndex)

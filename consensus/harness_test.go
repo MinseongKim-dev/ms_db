@@ -1,6 +1,8 @@
 package consensus
 
 import (
+	"bytes"
+	"encoding/gob"
 	"fmt"
 	"math/rand"
 	"sync"
@@ -23,26 +25,91 @@ type cluster struct {
 	applied    []map[int]string // per node: index -> command
 	lastApp    []int
 	failure    string
+
+	boot      []Config // configuration each node starts with
+	snapEvery int      // >0: every node snapshots every snapEvery entries
+	installs  []int    // snapshots delivered to each node by Raft
+	leaderOf  map[int]int
+	stopMon   chan struct{}
 }
 
 func newCluster(t *testing.T, n int, reliable bool) *cluster {
+	return newSnapCluster(t, n, reliable, 0)
+}
+
+// newSnapCluster is newCluster with every node taking a snapshot of its
+// applied commands every snapEvery entries.
+func newSnapCluster(t *testing.T, n int, reliable bool, snapEvery int) *cluster {
 	c := &cluster{
 		t: t, n: n, net: NewNetwork(),
 		rafts: make([]*Raft, n), persisters: make([]*MemoryPersister, n),
 		connected: make([]bool, n), gen: make([]int, n),
 		applied: make([]map[int]string, n), lastApp: make([]int, n),
+		boot: make([]Config, n), installs: make([]int, n), snapEvery: snapEvery,
+		leaderOf: map[int]int{}, stopMon: make(chan struct{}),
 	}
 	c.net.SetReliable(reliable)
 	for i := 0; i < n; i++ {
+		c.boot[i] = Bootstrap(n)
 		c.persisters[i] = &MemoryPersister{}
 		c.start(i)
 		c.connect(i)
 	}
+	go c.monitorLeaders()
 	t.Cleanup(c.cleanup)
 	return c
 }
 
+// addNode starts a new, empty server that is not in any configuration yet
+// (it must be added with a membership change) and returns its ID.
+func (c *cluster) addNode() int {
+	c.mu.Lock()
+	i := c.n
+	c.n++
+	c.rafts = append(c.rafts, nil)
+	c.persisters = append(c.persisters, &MemoryPersister{})
+	c.connected = append(c.connected, false)
+	c.gen = append(c.gen, 0)
+	c.applied = append(c.applied, map[int]string{})
+	c.lastApp = append(c.lastApp, 0)
+	c.boot = append(c.boot, Config{})
+	c.installs = append(c.installs, 0)
+	c.mu.Unlock()
+	c.start(i)
+	c.connect(i)
+	return i
+}
+
+// monitorLeaders samples every node often and fails the test if two nodes
+// ever lead in the same term (election safety), across membership changes.
+func (c *cluster) monitorLeaders() {
+	for {
+		select {
+		case <-c.stopMon:
+			return
+		case <-time.After(5 * time.Millisecond):
+		}
+		c.mu.Lock()
+		rafts := append([]*Raft(nil), c.rafts...)
+		c.mu.Unlock()
+		for id, rf := range rafts {
+			if rf == nil {
+				continue
+			}
+			if term, ok := rf.State(); ok {
+				c.mu.Lock()
+				if other, seen := c.leaderOf[term]; seen && other != id && c.failure == "" {
+					c.failure = fmt.Sprintf("term %d has two leaders: %d and %d", term, other, id)
+				}
+				c.leaderOf[term] = id
+				c.mu.Unlock()
+			}
+		}
+	}
+}
+
 func (c *cluster) cleanup() {
+	close(c.stopMon)
 	for i := range c.rafts {
 		if c.rafts[i] != nil {
 			c.rafts[i].Kill()
@@ -69,7 +136,10 @@ func (c *cluster) start(i int) {
 	c.lastApp[i] = 0
 	c.mu.Unlock()
 	ch := make(chan ApplyMsg)
-	rf := Make(i, c.n, c.net.End(i), c.persisters[i], ch)
+	c.mu.Lock()
+	boot := c.boot[i]
+	c.mu.Unlock()
+	rf := MakeNode(i, boot, c.net.End(i), c.persisters[i], ch)
 	c.mu.Lock()
 	c.rafts[i] = rf
 	c.mu.Unlock()
@@ -92,7 +162,8 @@ func (c *cluster) crash(i int) {
 }
 
 // applier checks state machine safety: no two nodes apply different
-// commands at the same index, and each node applies in order.
+// commands at the same index, and each node applies in order. Snapshots
+// count as applying every command they contain.
 func (c *cluster) applier(i, gen int, ch <-chan ApplyMsg) {
 	for m := range ch {
 		c.mu.Lock()
@@ -100,19 +171,85 @@ func (c *cluster) applier(i, gen int, ch <-chan ApplyMsg) {
 			c.mu.Unlock()
 			continue
 		}
-		cmd := string(m.Command)
-		for j := 0; j < c.n; j++ {
-			if old, ok := c.applied[j][m.Index]; ok && old != cmd && c.failure == "" {
-				c.failure = fmt.Sprintf("safety violated at index %d: node %d applied %q, node %d applied %q", m.Index, j, old, i, cmd)
-			}
+		if m.SnapshotValid {
+			c.installSnapshot(i, m)
+			c.mu.Unlock()
+			continue
 		}
+		cmd := string(m.Command)
+		switch m.Kind {
+		case KindNoop:
+			cmd = "noop"
+		case KindConfig:
+			cmd = "config " + m.Config.String()
+		}
+		c.check(i, m.Index, cmd)
 		if m.Index != c.lastApp[i]+1 && c.failure == "" {
 			c.failure = fmt.Sprintf("node %d applied index %d after %d", i, m.Index, c.lastApp[i])
 		}
 		c.lastApp[i] = m.Index
 		c.applied[i][m.Index] = cmd
+		rf := c.rafts[i]
+		var snap []byte
+		if c.snapEvery > 0 && m.Index%c.snapEvery == 0 {
+			snap = c.encodeApplied(i, m.Index)
+		}
 		c.mu.Unlock()
+		if snap != nil && rf != nil {
+			rf.Snapshot(m.Index, snap)
+		}
 	}
+}
+
+// check records a safety violation if another node applied something else
+// at index. Caller holds mu.
+func (c *cluster) check(i, index int, cmd string) {
+	for j := 0; j < c.n; j++ {
+		if old, ok := c.applied[j][index]; ok && old != cmd && c.failure == "" {
+			c.failure = fmt.Sprintf("safety violated at index %d: node %d applied %q, node %d applied %q", index, j, old, i, cmd)
+		}
+	}
+}
+
+// encodeApplied is node i's snapshot: its applied commands 1..upto in
+// order. Caller holds mu.
+func (c *cluster) encodeApplied(i, upto int) []byte {
+	cmds := make([]string, upto)
+	for k := 1; k <= upto; k++ {
+		v, ok := c.applied[i][k]
+		if !ok && c.failure == "" {
+			c.failure = fmt.Sprintf("node %d snapshots at %d without having applied %d", i, upto, k)
+		}
+		cmds[k-1] = v
+	}
+	var b bytes.Buffer
+	if err := gob.NewEncoder(&b).Encode(cmds); err != nil {
+		panic(err)
+	}
+	return b.Bytes()
+}
+
+// installSnapshot replaces node i's applied commands with a snapshot's.
+// Caller holds mu.
+func (c *cluster) installSnapshot(i int, m ApplyMsg) {
+	var cmds []string
+	if err := gob.NewDecoder(bytes.NewReader(m.Snapshot)).Decode(&cmds); err != nil {
+		c.failure = fmt.Sprintf("node %d: undecodable snapshot: %v", i, err)
+		return
+	}
+	if len(cmds) != m.SnapshotIndex && c.failure == "" {
+		c.failure = fmt.Sprintf("node %d: snapshot at %d holds %d commands", i, m.SnapshotIndex, len(cmds))
+	}
+	if m.SnapshotIndex < c.lastApp[i] && c.failure == "" {
+		c.failure = fmt.Sprintf("node %d: snapshot at %d would move it back from %d", i, m.SnapshotIndex, c.lastApp[i])
+	}
+	c.installs[i]++
+	c.applied[i] = map[int]string{}
+	for k, cmd := range cmds {
+		c.check(i, k+1, cmd)
+		c.applied[i][k+1] = cmd
+	}
+	c.lastApp[i] = m.SnapshotIndex
 }
 
 func (c *cluster) connect(i int) {
@@ -227,8 +364,9 @@ func (c *cluster) one(cmd string, expected int, retry bool) int {
 	start := 0
 	for time.Now().Before(deadline) {
 		index := -1
-		for k := 0; k < c.n; k++ {
-			start = (start + 1) % c.n
+		n := c.size()
+		for k := 0; k < n; k++ {
+			start = (start + 1) % n
 			if !c.isConnected(start) {
 				continue
 			}
@@ -254,6 +392,12 @@ func (c *cluster) one(cmd string, expected int, retry bool) int {
 	}
 	c.t.Fatalf("one(%q) failed to reach agreement before the deadline", cmd)
 	return -1
+}
+
+func (c *cluster) size() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
 }
 
 // waitCommitted waits for at least n nodes to apply index.

@@ -80,13 +80,27 @@ const clientsTable = "_clients"
 // An environmental failure while applying (log I/O, a corrupt page) is not
 // deterministic: the other nodes did not see it. Continuing would let this
 // copy diverge, so the node stops (fail-stop) and recovers on restart.
+//
+// Log compaction: every SnapshotEntries applied entries the node checkpoints
+// and hands Raft a copy of its database directory (see dbsnapshot.go). A
+// node that falls behind the leader's log receives that copy and swaps it
+// in for its own directory.
 type Replicated struct {
-	rf    *Raft
-	edb   *engine.DB
-	db    *execution.DB
-	id    int
-	seq   atomic.Uint64
-	nonce uint64
+	rf      *Raft
+	edb     atomic.Pointer[engine.DB] // replaced when a snapshot is installed
+	dataDir string
+	id      int
+	seq     atomic.Uint64
+	nonce   uint64
+
+	snapEvery int // applied entries between snapshots (0: never)
+	// covered is the highest Raft index the database is known to contain:
+	// the index file at startup, then every entry applied or skipped, or
+	// an installed snapshot's index. Only the apply loop touches it.
+	covered   int
+	sinceSnap int
+	dbClosed  bool         // an install failed after closing the old copy
+	installs  atomic.Int64 // snapshots installed over this node's copy (for tests)
 
 	mu      sync.Mutex
 	waiters map[int][]waiter // by log index; several if indexes get reused
@@ -108,9 +122,35 @@ type result struct {
 	err   error
 }
 
-// NewReplicated starts node id of an n-node cluster. dataDir holds this
-// node's crash-safe database copy; it is recovered, not wiped, on restart.
+// DefaultSnapshotEntries is how many applied entries pass between two
+// snapshots of a node's database.
+const DefaultSnapshotEntries = 1000
+
+// ReplicatedOptions tune a node. The zero value means the defaults.
+type ReplicatedOptions struct {
+	// SnapshotEntries: applied entries between snapshots; 0 means
+	// DefaultSnapshotEntries, negative disables snapshots.
+	SnapshotEntries int
+}
+
+// NewReplicated starts node id of a cluster founded by nodes 0..n-1.
+// dataDir holds this node's crash-safe database copy; it is recovered, not
+// wiped, on restart.
 func NewReplicated(id, n int, tr Transport, p Persister, dataDir string) (*Replicated, error) {
+	return NewReplicatedNode(id, Bootstrap(n), tr, p, dataDir, nil)
+}
+
+// NewReplicatedNode starts node id with boot as the founding configuration
+// (see MakeNode). A node joining an existing cluster passes an empty
+// Config and is then added by the leader with AddNode.
+func NewReplicatedNode(id int, boot Config, tr Transport, p Persister, dataDir string, opts *ReplicatedOptions) (*Replicated, error) {
+	if err := recoverDir(dataDir); err != nil {
+		return nil, err
+	}
+	covered, err := readIndexFile(dataDir)
+	if err != nil {
+		return nil, err
+	}
 	edb, err := engine.Open(dataDir, nil)
 	if err != nil {
 		return nil, err
@@ -122,19 +162,28 @@ func NewReplicated(id, n int, tr Transport, p Persister, dataDir string) (*Repli
 		edb.Close()
 		return nil, err
 	}
-	r := &Replicated{edb: edb, db: edb.DB, id: id, nonce: rand.Uint64(), waiters: map[int][]waiter{},
-		stop: make(chan struct{}), done: make(chan struct{})}
-	r.rf = Make(id, n, tr, p, ch)
+	r := &Replicated{dataDir: dataDir, id: id, nonce: rand.Uint64(), waiters: map[int][]waiter{},
+		stop: make(chan struct{}), done: make(chan struct{}), snapEvery: DefaultSnapshotEntries}
+	if opts != nil && opts.SnapshotEntries != 0 {
+		r.snapEvery = max(opts.SnapshotEntries, 0)
+	}
+	r.edb.Store(edb)
+	r.covered = max(covered, int(edb.AppliedIndex()))
+	r.rf = MakeNode(id, boot, tr, p, ch)
 	go r.applyLoop(ch, edb.AppliedIndex())
 	return r, nil
 }
+
+func (r *Replicated) db() *execution.DB { return r.edb.Load().DB }
 
 // Raft exposes the node (for an RPC server or tests).
 func (r *Replicated) Raft() *Raft { return r.rf }
 
 // Local is this node's copy of the database, for stale local reads and
-// inspection. Writes must go through Exec.
-func (r *Replicated) Local() *execution.DB { return r.db }
+// inspection. Writes must go through Exec. Installing a snapshot replaces
+// the copy, so call Local again for each read rather than keeping it: a
+// read on the replaced copy fails (it is closed).
+func (r *Replicated) Local() *execution.DB { return r.db() }
 
 // IsLeader reports whether this node currently believes it leads.
 func (r *Replicated) IsLeader() bool { _, ok := r.rf.State(); return ok }
@@ -222,6 +271,14 @@ func (q *Request) validate() error {
 			if x.AsOf != nil && len(q.Stmts) > 1 {
 				return errors.New("consensus: AS OF only as a request of its own")
 			}
+		case *sql.CreateTable, *sql.CreateIndex:
+			// DDL is not transactional in the engine: in a batch whose
+			// later statement fails, the table would stay while the
+			// rest rolls back, and the entry's Raft index would not be
+			// recorded. Alone in its request it either happens or not.
+			if len(q.Stmts) > 1 {
+				return errors.New("consensus: CREATE TABLE/INDEX only as a request of its own (DDL is not transactional)")
+			}
 		}
 	}
 	return nil
@@ -254,33 +311,125 @@ func (r *Replicated) applyLoop(ch <-chan ApplyMsg, applied uint64) {
 		case <-r.stop:
 			return
 		}
+		if m.SnapshotValid {
+			if err := r.installSnapshot(m); err != nil {
+				r.failStop(0, "", err)
+				return
+			}
+			continue
+		}
 		if uint64(m.Index) <= applied {
+			r.covered = max(r.covered, m.Index)
 			continue // already durable in this copy before the restart
 		}
-		var req Request
-		var reply *Reply
-		err := json.Unmarshal(m.Command, &req)
-		if err == nil {
-			reply, err = r.apply(m.Index, &req)
-		}
-		if environmental(err) {
-			r.mu.Lock()
-			r.failed = err
-			for _, w := range r.waiters[m.Index] {
-				w.ch <- result{reqID: req.ID, err: err}
+		if m.Kind != KindCommand {
+			// A no-op or a configuration entry changes no data. A request
+			// whose index it took learns it lost the race.
+			r.notify(m.Index, result{})
+		} else {
+			var req Request
+			var reply *Reply
+			err := json.Unmarshal(m.Command, &req)
+			if err == nil {
+				reply, err = r.apply(m.Index, &req)
 			}
-			r.mu.Unlock()
-			r.rf.Kill() // stop voting and leading with a divergent copy
-			return
+			if environmental(err) {
+				r.failStop(m.Index, req.ID, err)
+				return
+			}
+			// Every waiter at this index learns what committed there;
+			// each compares the request ID with its own.
+			r.notify(m.Index, result{reqID: req.ID, reply: reply, err: err})
 		}
-		r.mu.Lock()
-		// Every waiter at this index learns what committed there; each
-		// compares the request ID with its own.
-		for _, w := range r.waiters[m.Index] {
-			w.ch <- result{reqID: req.ID, reply: reply, err: err}
+		r.covered = max(r.covered, m.Index)
+		r.sinceSnap++
+		if r.snapEvery > 0 && r.sinceSnap >= r.snapEvery {
+			if err := r.snapshot(m.Index); err != nil {
+				r.failStop(0, "", err)
+				return
+			}
 		}
-		r.mu.Unlock()
 	}
+}
+
+func (r *Replicated) notify(index int, res result) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, w := range r.waiters[index] {
+		w.ch <- res
+	}
+}
+
+// failStop stops the node after an environmental failure: continuing
+// could let this copy diverge from the others.
+func (r *Replicated) failStop(index int, reqID string, err error) {
+	r.mu.Lock()
+	r.failed = err
+	if index > 0 {
+		for _, w := range r.waiters[index] {
+			w.ch <- result{reqID: reqID, err: err}
+		}
+	}
+	r.mu.Unlock()
+	r.rf.Kill() // stop voting and leading with a divergent copy
+}
+
+// snapshot hands Raft a copy of the database covering index, after first
+// recording index in the directory's index file (so a crash right after
+// Raft saves the snapshot never finds a directory that claims less).
+func (r *Replicated) snapshot(index int) error {
+	data, err := takeDBSnapshot(r.edb.Load(), r.dataDir, index)
+	if err != nil {
+		return err
+	}
+	if err := writeIndexFile(r.dataDir, index); err != nil {
+		return err
+	}
+	r.rf.Snapshot(index, data)
+	r.sinceSnap = 0
+	return nil
+}
+
+// installSnapshot replaces this node's database with a snapshot's copy,
+// unless the database already covers the snapshot: at startup Raft hands
+// back its own latest snapshot, which this directory normally contains
+// already (it was taken from it, or installed into it), and after a
+// restart Raft may accept a leader's snapshot the copy is already past.
+// Installing one of those would move the copy backwards while later
+// entries it already holds get skipped as applied.
+func (r *Replicated) installSnapshot(m ApplyMsg) error {
+	if m.SnapshotIndex <= r.covered {
+		return nil
+	}
+	s, err := decodeDBSnapshot(m.Snapshot)
+	if err != nil {
+		return err
+	}
+	if s.Index != m.SnapshotIndex {
+		return fmt.Errorf("consensus: snapshot says index %d, Raft says %d", s.Index, m.SnapshotIndex)
+	}
+	tmp := r.dataDir + ".install"
+	if err := writeDBSnapshot(s, tmp); err != nil {
+		return err
+	}
+	// Nothing is being applied (this is the apply loop). Close the old copy
+	// to release its directory lock before the swap. Its close error does
+	// not matter: the copy is being thrown away.
+	r.edb.Load().Close()
+	r.dbClosed = true
+	if err := swapDir(r.dataDir, tmp); err != nil {
+		return err
+	}
+	edb, err := engine.Open(r.dataDir, nil)
+	if err != nil {
+		return err
+	}
+	r.dbClosed = false
+	r.edb.Store(edb)
+	r.covered = m.SnapshotIndex
+	r.sinceSnap = 0
+	r.installs.Add(1)
+	return nil
 }
 
 // apply runs one committed request. A request of SELECTs only reads a
@@ -301,14 +450,15 @@ func (r *Replicated) apply(index int, req *Request) (*Reply, error) {
 		}
 	}
 	if readOnly && len(req.Stmts) == 1 {
-		res, err := r.db.Query(req.Stmts[0])
+		res, err := r.db().Query(req.Stmts[0])
 		if err != nil {
 			return nil, err
 		}
 		return &Reply{Results: []*execution.Result{res}}, nil
 	}
 
-	tx := r.db.Begin()
+	db := r.db()
+	tx := db.Begin()
 	tx.SetApplyIndex(uint64(index))
 	var found bool
 	if req.Client != "" && !readOnly {
@@ -344,7 +494,7 @@ func (r *Replicated) apply(index int, req *Request) (*Reply, error) {
 	if req.Client != "" {
 		// The summary's CSN is the one this commit will get: requests are
 		// applied one at a time, so it is the next CSN.
-		csn := r.db.LastCSN() + 1
+		csn := db.LastCSN() + 1
 		sum := encodeSummary(csn, reply.Results)
 		q := fmt.Sprintf("INSERT INTO %s VALUES ('%s', %d, '%s')", clientsTable, req.Client, req.Seq, sum)
 		if found {
@@ -391,6 +541,68 @@ func decodeSummary(s string, n int) (*Reply, error) {
 	return reply, nil
 }
 
+// AddNode adds server id (already started with NewReplicatedNode and an
+// empty Config) to the cluster: first as a learner, which receives the log
+// or a snapshot without voting, then, once it has caught up, as a voter.
+// addr is its Raft address for transports that need one ("" otherwise).
+// Call it on the leader; it returns ErrNotLeader elsewhere.
+func (r *Replicated) AddNode(id int, addr string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	if err := r.changeConfig(ConfigChange{Op: AddLearner, ID: id, Addr: addr}, deadline); err != nil {
+		return err
+	}
+	return r.changeConfig(ConfigChange{Op: Promote, ID: id}, deadline)
+}
+
+// RemoveNode takes server id (a voter or learner, possibly this leader
+// itself) out of the cluster.
+func (r *Replicated) RemoveNode(id int, timeout time.Duration) error {
+	return r.changeConfig(ConfigChange{Op: Remove, ID: id}, time.Now().Add(timeout))
+}
+
+// changeConfig proposes ch until its entry commits, retrying while an
+// earlier change is in flight or the learner is still catching up.
+func (r *Replicated) changeConfig(ch ConfigChange, deadline time.Time) error {
+	for {
+		idx, _, err := r.rf.ChangeConfig(ch)
+		switch {
+		case errors.Is(err, ErrRaftNotLeader):
+			return ErrNotLeader
+		case errors.Is(err, ErrBadChange):
+			if applied(r.rf.Config(), ch) {
+				return nil // already in effect
+			}
+			return err
+		case err == nil:
+			for !r.rf.Committed(idx) && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			// Committed at idx, but possibly another leader's entry: check
+			// that the configuration is the one asked for.
+			if r.rf.Committed(idx) && applied(r.rf.Config(), ch) {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%w (membership change %+v)", ErrTimeout, ch)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// applied reports whether cfg already reflects ch.
+func applied(cfg Config, ch ConfigChange) bool {
+	switch ch.Op {
+	case AddLearner:
+		return cfg.IsLearner(ch.ID) || cfg.IsVoter(ch.ID)
+	case Promote:
+		return cfg.IsVoter(ch.ID)
+	case Remove:
+		return !cfg.IsLearner(ch.ID) && !cfg.IsVoter(ch.ID)
+	}
+	return false
+}
+
 // environmental reports errors that come from this node's storage rather
 // than from the statement, so another node would not see them.
 func environmental(err error) bool {
@@ -416,5 +628,8 @@ func (r *Replicated) Close() error {
 	r.mu.Unlock()
 	close(r.stop)
 	<-r.done // no statement is running on db after this
-	return r.edb.Close()
+	if r.dbClosed {
+		return r.failed
+	}
+	return r.edb.Load().Close()
 }

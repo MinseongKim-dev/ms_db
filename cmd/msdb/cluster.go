@@ -67,7 +67,14 @@ func clusterStatus(err error) int {
 //
 // Raft talks net/rpc on the --cluster addresses; clients POST SQL to
 // /sql on --http. A follower answers 421 with a leader hint.
-func runCluster(id int, peers, httpAddr, dataDir string) error {
+//
+// With --join the node starts outside the cluster (its ID is not among the
+// founding nodes 0..n-1 of the existing --cluster list, which it extends
+// with its own address) and waits to be added: POST /membership
+// {"op":"add","id":3,"addr":"127.0.0.1:7004"} to the leader adds it as a
+// learner, lets it catch up, then makes it a voter. {"op":"remove","id":1}
+// takes a node out.
+func runCluster(id int, peers, httpAddr, dataDir string, join bool) error {
 	addrs := strings.Split(peers, ",")
 	if id < 0 || id >= len(addrs) {
 		return fmt.Errorf("--cluster-id %d out of range for %d peers", id, len(addrs))
@@ -81,7 +88,11 @@ func runCluster(id int, peers, httpAddr, dataDir string) error {
 	}
 	tr := consensus.NewRPCTransport(addrs)
 	p := consensus.NewFilePersister(filepath.Join(dataDir, "raft.state"))
-	node, err := consensus.NewReplicated(id, len(addrs), tr, p, filepath.Join(dataDir, "db"))
+	boot := consensus.Bootstrap(len(addrs))
+	if join {
+		boot = consensus.Config{}
+	}
+	node, err := consensus.NewReplicatedNode(id, boot, tr, p, filepath.Join(dataDir, "db"), nil)
 	if err != nil {
 		return err
 	}
@@ -158,6 +169,39 @@ func runCluster(id int, peers, httpAddr, dataDir string) error {
 		w.WriteHeader(status)
 		json.NewEncoder(w).Encode(resp)
 	})
+	mux.HandleFunc("/membership", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Op   string `json:"op"`
+			ID   int    `json:"id"`
+			Addr string `json:"addr"`
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST a JSON request", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var err error
+		switch req.Op {
+		case "add":
+			err = node.AddNode(req.ID, req.Addr, 20*time.Second)
+		case "remove":
+			err = node.RemoveNode(req.ID, 20*time.Second)
+		default:
+			http.Error(w, `op must be "add" or "remove"`, http.StatusBadRequest)
+			return
+		}
+		resp := sqlResponse{Leader: node.Leader()}
+		status := clusterStatus(err)
+		if err != nil {
+			resp.Error = err.Error()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(resp)
+	})
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		st := node.Raft().Stats()
 		w.Header().Set("Content-Type", "application/json")
@@ -166,6 +210,7 @@ func runCluster(id int, peers, httpAddr, dataDir string) error {
 			"id": id, "term": st.Term, "leader": st.Role == "leader", "leaderHint": node.Leader(),
 			"role": st.Role, "commitIndex": st.CommitIndex, "lastApplied": st.LastApplied, "logLen": st.LogLen,
 			"lastCSN": node.Local().LastCSN(), "appliedIndex": node.Local().AppliedIndex(),
+			"snapIndex": st.SnapIndex, "voters": st.Voters, "learners": st.Learners,
 		})
 	})
 
