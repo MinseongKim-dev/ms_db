@@ -271,6 +271,14 @@ func (q *Request) validate() error {
 			if x.AsOf != nil && len(q.Stmts) > 1 {
 				return errors.New("consensus: AS OF only as a request of its own")
 			}
+		case *sql.CreateTable, *sql.CreateIndex:
+			// DDL is not transactional in the engine: in a batch whose
+			// later statement fails, the table would stay while the
+			// rest rolls back, and the entry's Raft index would not be
+			// recorded. Alone in its request it either happens or not.
+			if len(q.Stmts) > 1 {
+				return errors.New("consensus: CREATE TABLE/INDEX only as a request of its own (DDL is not transactional)")
+			}
 		}
 	}
 	return nil

@@ -323,3 +323,28 @@ func TestExactlyOnceAndBatches(t *testing.T) {
 		t.Fatal("BEGIN inside a request accepted")
 	}
 }
+
+// DDL is not transactional in the engine, so a request may not mix it with
+// other statements: [CREATE TABLE, failing INSERT] would otherwise leave
+// the table behind while the rest rolled back, without recording the
+// entry's index. The request is refused before anything runs.
+func TestReplicatedDDLOnlyAlone(t *testing.T) {
+	c := newSQLCluster(t, 1)
+	c.exec("CREATE TABLE kv (k INT, v INT)")
+	r := c.nodes[0]
+	_, err := r.ExecBatch("", 0, []string{"CREATE TABLE t2 (a INT)", "INSERT INTO t2 VALUES ('x')"})
+	if err == nil {
+		t.Fatal("mixed DDL batch accepted")
+	}
+	if _, err := r.Local().Query("SELECT COUNT(*) FROM t2"); err == nil {
+		t.Error("table from the refused batch exists")
+	}
+	if _, err := r.ExecBatch("", 0, []string{"INSERT INTO kv VALUES (1, 1)", "CREATE INDEX kv_k ON kv (k)"}); err == nil {
+		t.Error("CREATE INDEX mixed into a batch accepted")
+	}
+	// Alone, DDL still works, and so do batches without it.
+	c.exec("CREATE TABLE t2 (a INT)")
+	if _, err := r.ExecBatch("", 0, []string{"INSERT INTO t2 VALUES (1)", "INSERT INTO t2 VALUES (2)"}); err != nil {
+		t.Fatal(err)
+	}
+}
