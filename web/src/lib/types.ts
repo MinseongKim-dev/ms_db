@@ -102,6 +102,23 @@ export interface EngineEvent {
   page: number
   arg: number
 }
+/** One anomaly from the WAL and transaction observer (observer/agent.go).
+ *  Rules decide; a model, if configured, only rewrites the explanation. */
+export interface ObserverReport {
+  id: number
+  rule: string
+  severity: string
+  summary: string
+  facts: { name: string; value: number }[] | null
+  at: string
+  explanation: string
+  explainedBy: string
+  cleared?: string
+}
+export interface ObserverState {
+  active: string[]
+  reports: ObserverReport[]
+}
 export interface Frame {
   frame: number
   counts: Partial<Record<EventKind, number>>
@@ -110,6 +127,8 @@ export interface Frame {
   state?: State
   /** The server could not read the engine's state for this frame. */
   error?: string
+  /** Absent when no observer runs. */
+  observer?: ObserverState
 }
 export type Command =
   | { op: 'insert_range'; from: number; to: number }

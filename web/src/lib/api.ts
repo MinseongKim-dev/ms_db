@@ -1,6 +1,8 @@
+import { REPLAY, REPLAY_REFUSED } from './replay'
 import type { Command, CommandResult, SQLResult } from './types'
 
 export async function runCommand(c: Command): Promise<CommandResult> {
+  if (REPLAY) throw new Error(REPLAY_REFUSED)
   const res = await fetch('/api/workload', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -46,6 +48,7 @@ export function describe(c: Command): string {
 }
 
 export async function runSQL(sql: string): Promise<SQLResult> {
+  if (REPLAY) throw new Error(REPLAY_REFUSED)
   const res = await fetch('/api/sql', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -58,6 +61,7 @@ export async function runSQL(sql: string): Promise<SQLResult> {
 /** A read-only SELECT (AS OF allowed) outside the console's session, so it
  *  never runs inside or aborts a transaction the user opened there. */
 export async function runQuery(sql: string): Promise<SQLResult> {
+  if (REPLAY) throw new Error(REPLAY_REFUSED)
   const res = await fetch('/api/query', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -68,6 +72,7 @@ export async function runQuery(sql: string): Promise<SQLResult> {
 }
 
 export async function checkpoint(): Promise<void> {
+  if (REPLAY) throw new Error(REPLAY_REFUSED)
   const res = await fetch('/api/checkpoint', { method: 'POST' })
   if (!res.ok) throw new Error(await res.text())
 }

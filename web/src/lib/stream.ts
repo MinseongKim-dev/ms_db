@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { EngineEvent, EventKind, Frame, State } from './types'
+import { REPLAY, loadRecording, sceneAt, type Scene } from './replay'
+import type { EngineEvent, EventKind, Frame, ObserverState, State } from './types'
 
 export type Conn = 'connecting' | 'live' | 'offline'
 
@@ -42,6 +43,8 @@ export function useStudio() {
   const [paused, setPaused] = useState(false)
   const [queued, setQueued] = useState(0)
   const [frameError, setFrameError] = useState('')
+  const [observer, setObserver] = useState<ObserverState | null>(null)
+  const [scene, setScene] = useState<Scene | null>(null)
 
   const pausedRef = useRef(false)
   const queue = useRef<Frame[]>([])
@@ -50,6 +53,7 @@ export function useStudio() {
 
   const apply = useCallback((f: Frame) => {
     if (f.state) setState(f.state)
+    setObserver(f.observer ?? null)
     setFrameError(f.error ?? '')
     setFrameNo(f.frame)
 
@@ -97,23 +101,58 @@ export function useStudio() {
     prev.current = { t: now, ops, dropped: f.dropped }
   }, [])
 
+  // Frames from a running engine, or from the recording in the static demo.
+  const receive = useCallback((f: Frame) => {
+    if (pausedRef.current) {
+      queue.current.push(f)
+      if (queue.current.length > 600) queue.current.shift()
+      setQueued(queue.current.length)
+    } else {
+      apply(f)
+    }
+  }, [apply])
+
   useEffect(() => {
+    if (!REPLAY) return
+    let timer: number | undefined
+    let stopped = false
+    loadRecording().then((rec) => {
+      if (stopped) return
+      setConn('live')
+      // Frame numbers keep growing across loops: the tree view uses them
+      // to fade recent changes.
+      let offset = 0
+      const last = rec.frames.length ? rec.frames[rec.frames.length - 1].frame.frame : 0
+      const play = (i: number) => {
+        if (stopped) return
+        if (i >= rec.frames.length) {
+          offset += last
+          timer = window.setTimeout(() => play(0), 3000)
+          return
+        }
+        const { at, frame } = rec.frames[i]
+        setScene(sceneAt(rec, at))
+        receive({ ...frame, frame: frame.frame + offset })
+        const next = i + 1 < rec.frames.length ? rec.frames[i + 1].at - at : 0
+        timer = window.setTimeout(() => play(i + 1), Math.max(0, next))
+      }
+      play(0)
+    }).catch(() => setConn('offline'))
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+    }
+  }, [receive])
+
+  useEffect(() => {
+    if (REPLAY) return
     let es: EventSource | null = null
     let retry: number | undefined
     const connect = () => {
       setConn('connecting')
       es = new EventSource('/api/events')
       es.onopen = () => setConn('live')
-      es.onmessage = (msg) => {
-        const f = JSON.parse(msg.data) as Frame
-        if (pausedRef.current) {
-          queue.current.push(f)
-          if (queue.current.length > 600) queue.current.shift()
-          setQueued(queue.current.length)
-        } else {
-          apply(f)
-        }
-      }
+      es.onmessage = (msg) => receive(JSON.parse(msg.data) as Frame)
       es.onerror = () => {
         setConn('offline')
         es?.close()
@@ -125,7 +164,7 @@ export function useStudio() {
       es?.close()
       window.clearTimeout(retry)
     }
-  }, [apply])
+  }, [receive])
 
   const pause = useCallback(() => {
     pausedRef.current = true
@@ -147,5 +186,5 @@ export function useStudio() {
     if (f) apply(f)
   }, [apply])
 
-  return { conn, state, frameError, frameNo, log, history, activity, paused, queued, pause, resume, step }
+  return { conn, state, frameError, observer, scene, frameNo, log, history, activity, paused, queued, pause, resume, step }
 }
