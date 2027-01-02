@@ -186,3 +186,118 @@ func TestClusterOfProcesses(t *testing.T) {
 		t.Fatalf("after /txn: %+v", r.Rows)
 	}
 }
+
+// TestClusterJoinAndRemove grows a cluster of three processes to four by
+// starting a node with --join and adding it through /membership, checks
+// that its copy catches up, then removes a founding node, kills it and
+// keeps writing with the remaining three.
+func TestClusterJoinAndRemove(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs processes")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "msdb")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	const n = 4
+	raft, httpA := make([]string, n), make([]string, n)
+	for i := 0; i < n; i++ {
+		raft[i], httpA[i] = freeAddr(t), freeAddr(t)
+	}
+	procs := make([]*exec.Cmd, n)
+	start := func(i int, peers string, extra ...string) {
+		args := append([]string{"--cluster", peers, "--cluster-id", fmt.Sprint(i),
+			"--http", httpA[i], "--data", filepath.Join(dir, fmt.Sprint("node", i))}, extra...)
+		cmd := exec.Command(bin, args...)
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		procs[i] = cmd
+	}
+	founders := fmt.Sprint(raft[0], ",", raft[1], ",", raft[2])
+	for i := 0; i < 3; i++ {
+		start(i, founders)
+	}
+	defer func() {
+		for _, p := range procs {
+			if p != nil && p.Process != nil {
+				p.Process.Kill()
+				p.Wait()
+			}
+		}
+	}()
+	client := &http.Client{Timeout: 25 * time.Second}
+	alive := []bool{true, true, true, false}
+	// postAny sends body to path on every live node until one answers 200.
+	postAny := func(path, body string) {
+		t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			for i := 0; i < n; i++ {
+				if !alive[i] {
+					continue
+				}
+				resp, err := client.Post("http://"+httpA[i]+path, "application/json", bytes.NewBufferString(body))
+				if err != nil {
+					continue
+				}
+				var r sqlResponse
+				json.NewDecoder(resp.Body).Decode(&r)
+				resp.Body.Close()
+				switch resp.StatusCode {
+				case http.StatusOK:
+					return
+				case http.StatusUnprocessableEntity, http.StatusBadRequest:
+					t.Fatalf("%s %s: %s", path, body, r.Error)
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatalf("%s %s: no leader ran it", path, body)
+	}
+	local := func(i int) string {
+		resp, err := client.Post("http://"+httpA[i]+"/local", "text/plain", bytes.NewBufferString("SELECT COUNT(*), SUM(v) FROM kv"))
+		if err != nil {
+			return err.Error()
+		}
+		defer resp.Body.Close()
+		var r sqlResponse
+		json.NewDecoder(resp.Body).Decode(&r)
+		if len(r.Rows) != 1 {
+			return r.Error
+		}
+		return r.Rows[0][0] + " " + r.Rows[0][1]
+	}
+	waitLocal := func(i int, want string) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for local(i) != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("node %d holds %q, want %q", i, local(i), want)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	postAny("/sql", "CREATE TABLE kv (k INT, v INT)")
+	for i := 1; i <= 5; i++ {
+		postAny("/sql", fmt.Sprintf("INSERT INTO kv VALUES (%d, %d)", i, i*10))
+	}
+	start(3, founders+","+raft[3], "--join")
+	postAny("/membership", fmt.Sprintf(`{"op":"add","id":3,"addr":%q}`, raft[3]))
+	alive[3] = true
+	postAny("/sql", "INSERT INTO kv VALUES (6, 60)")
+	waitLocal(3, "6 210")
+
+	// Remove founding node 0 (leader or not), then kill it.
+	postAny("/membership", `{"op":"remove","id":0}`)
+	procs[0].Process.Kill()
+	procs[0].Wait()
+	alive[0] = false
+	postAny("/sql", "INSERT INTO kv VALUES (7, 70)")
+	for _, i := range []int{1, 2, 3} {
+		waitLocal(i, "7 280")
+	}
+}

@@ -12,16 +12,24 @@ import (
 type sqlCluster struct {
 	t     *testing.T
 	net   *Network
+	base  string
 	dirs  []string
 	ps    []*MemoryPersister
 	nodes []*Replicated
+	boot  []Config
+	opts  *ReplicatedOptions
 }
 
 func newSQLCluster(t *testing.T, n int) *sqlCluster {
+	return newSQLClusterOpts(t, n, nil)
+}
+
+func newSQLClusterOpts(t *testing.T, n int, opts *ReplicatedOptions) *sqlCluster {
 	base := t.TempDir()
-	c := &sqlCluster{t: t, net: NewNetwork(), nodes: make([]*Replicated, n), ps: make([]*MemoryPersister, n)}
+	c := &sqlCluster{t: t, net: NewNetwork(), base: base, nodes: make([]*Replicated, n), ps: make([]*MemoryPersister, n), opts: opts}
 	for i := 0; i < n; i++ {
 		c.dirs = append(c.dirs, filepath.Join(base, fmt.Sprint("node", i)))
+		c.boot = append(c.boot, Bootstrap(n))
 		c.ps[i] = &MemoryPersister{}
 		c.start(i)
 		c.net.Connect(i, true)
@@ -37,7 +45,7 @@ func newSQLCluster(t *testing.T, n int) *sqlCluster {
 }
 
 func (c *sqlCluster) start(i int) {
-	r, err := NewReplicated(i, len(c.nodes), c.net.End(i), c.ps[i], c.dirs[i])
+	r, err := NewReplicatedNode(i, c.boot[i], c.net.End(i), c.ps[i], c.dirs[i], c.opts)
 	if err != nil {
 		c.t.Fatal(err)
 	}

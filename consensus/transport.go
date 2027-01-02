@@ -21,17 +21,22 @@ type Transport interface {
 	Call(to int, method string, args, reply any) bool
 }
 
-// Persister stores a node's Raft state across crashes.
+// Persister stores a node's Raft state and its latest snapshot across
+// crashes. SaveStateAndSnapshot must replace both atomically: a crash may
+// leave the old pair or the new pair, never a mix.
 type Persister interface {
 	Save(state []byte)
+	SaveStateAndSnapshot(state, snapshot []byte)
 	Load() []byte
+	LoadSnapshot() []byte
 }
 
 // MemoryPersister keeps state in memory; Copy hands the "disk" of a crashed
 // node to its replacement.
 type MemoryPersister struct {
-	mu    sync.Mutex
-	state []byte
+	mu       sync.Mutex
+	state    []byte
+	snapshot []byte
 }
 
 func (p *MemoryPersister) Save(state []byte) {
@@ -40,53 +45,121 @@ func (p *MemoryPersister) Save(state []byte) {
 	p.state = append([]byte(nil), state...)
 }
 
+func (p *MemoryPersister) SaveStateAndSnapshot(state, snapshot []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.state = append([]byte(nil), state...)
+	p.snapshot = append([]byte(nil), snapshot...)
+}
+
 func (p *MemoryPersister) Load() []byte {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]byte(nil), p.state...)
 }
 
+func (p *MemoryPersister) LoadSnapshot() []byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]byte(nil), p.snapshot...)
+}
+
+// StateSize and SnapshotSize report how much is stored (for tests).
+func (p *MemoryPersister) StateSize() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.state)
+}
+
+func (p *MemoryPersister) SnapshotSize() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.snapshot)
+}
+
 // Copy returns an independent persister holding the same state.
 func (p *MemoryPersister) Copy() *MemoryPersister {
-	return &MemoryPersister{state: p.Load()}
+	return &MemoryPersister{state: p.Load(), snapshot: p.LoadSnapshot()}
 }
 
 // FilePersister keeps state in a file, replaced atomically on every save.
+// A snapshot goes to a file of its own, named with a sequence number; the
+// state file records that name, so replacing the state file is what
+// switches to a new snapshot, and a crash in between leaves the old pair.
 type FilePersister struct {
 	mu   sync.Mutex
 	path string
+	snap string // file name (in the same directory) of the current snapshot
+	seq  int
 }
 
 func NewFilePersister(path string) *FilePersister { return &FilePersister{path: path} }
 
+// fileState is the state file's content.
+type fileState struct {
+	State    []byte
+	Snapshot string
+}
+
 func (p *FilePersister) Save(state []byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	tmp := p.path + ".tmp"
+	p.writeState(state)
+}
+
+func (p *FilePersister) SaveStateAndSnapshot(state, snapshot []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	old := p.snap
+	p.seq++
+	name := fmt.Sprintf("%s.snap.%d", filepath.Base(p.path), p.seq)
+	if err := writeFileSync(filepath.Join(filepath.Dir(p.path), name), snapshot); err != nil {
+		panic(fmt.Sprintf("consensus: persisting snapshot: %v", err))
+	}
+	p.snap = name
+	p.writeState(state) // the switch: from here on the new pair is loaded
+	if old != "" && old != name {
+		os.Remove(filepath.Join(filepath.Dir(p.path), old))
+	}
+}
+
+// writeState replaces the state file atomically. Caller holds mu.
+func (p *FilePersister) writeState(state []byte) {
+	var b bytes.Buffer
+	if err := gob.NewEncoder(&b).Encode(fileState{State: state, Snapshot: p.snap}); err != nil {
+		panic(err)
+	}
+	if err := writeFileSync(p.path, b.Bytes()); err != nil {
+		// Raft must not answer an RPC whose effect it could not persist.
+		panic(fmt.Sprintf("consensus: persisting raft state: %v", err))
+	}
+}
+
+// writeFileSync writes path through a temp file, fsyncs it, renames it
+// into place and fsyncs the directory, so the rename itself is durable
+// (else a power loss could bring back the previous state and a vote
+// already granted).
+func writeFileSync(path string, data []byte) error {
+	tmp := path + ".tmp"
 	f, err := os.Create(tmp)
 	if err == nil {
-		_, err = f.Write(state)
+		_, err = f.Write(data)
 		if err == nil {
 			err = f.Sync()
 		}
 		f.Close()
 	}
 	if err == nil {
-		err = os.Rename(tmp, p.path)
+		err = os.Rename(tmp, path)
 	}
 	if err == nil {
-		// The rename itself must be durable too, or a power loss could
-		// bring back the previous state (and a vote already granted).
 		var d *os.File
-		if d, err = os.Open(filepath.Dir(p.path)); err == nil {
+		if d, err = os.Open(filepath.Dir(path)); err == nil {
 			err = d.Sync()
 			d.Close()
 		}
 	}
-	if err != nil {
-		// Raft must not answer an RPC whose effect it could not persist.
-		panic(fmt.Sprintf("consensus: persisting raft state: %v", err))
-	}
+	return err
 }
 
 // Load returns the saved state, or nothing for a node that never saved.
@@ -96,10 +169,49 @@ func (p *FilePersister) Load() []byte {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	b, err := os.ReadFile(p.path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
 		panic(fmt.Sprintf("consensus: reading raft state: %v", err))
 	}
+	var fs fileState
+	if err := gob.NewDecoder(bytes.NewReader(b)).Decode(&fs); err != nil {
+		// A file written before snapshots existed holds the raw state.
+		return b
+	}
+	p.snap = fs.Snapshot
+	if _, err := fmt.Sscanf(fs.Snapshot, filepath.Base(p.path)+".snap.%d", &p.seq); err != nil {
+		p.seq = 0
+	}
+	p.removeStaleSnapshots()
+	return fs.State
+}
+
+// LoadSnapshot returns the snapshot the state file refers to.
+func (p *FilePersister) LoadSnapshot() []byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.snap == "" {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(filepath.Dir(p.path), p.snap))
+	if err != nil {
+		panic(fmt.Sprintf("consensus: reading snapshot: %v", err))
+	}
 	return b
+}
+
+// removeStaleSnapshots deletes snapshot files a crash left behind (written
+// but never switched to, or switched away from but not yet deleted).
+func (p *FilePersister) removeStaleSnapshots() {
+	dir := filepath.Dir(p.path)
+	names, _ := filepath.Glob(filepath.Join(dir, filepath.Base(p.path)+".snap.*"))
+	for _, n := range names {
+		if filepath.Base(n) != p.snap {
+			os.Remove(n)
+		}
+	}
 }
 
 // dispatch routes an RPC by name to a node's handlers.
@@ -112,6 +224,8 @@ func dispatch(rf *Raft, method string, args, reply any) bool {
 		rf.HandleRequestVote(args.(*RequestVoteArgs), reply.(*RequestVoteReply))
 	case "AppendEntries":
 		rf.HandleAppendEntries(args.(*AppendEntriesArgs), reply.(*AppendEntriesReply))
+	case "InstallSnapshot":
+		rf.HandleInstallSnapshot(args.(*InstallSnapshotArgs), reply.(*InstallSnapshotReply))
 	default:
 		return false
 	}
@@ -235,6 +349,8 @@ func newReply(method string) any {
 		return &RequestVoteReply{}
 	case "AppendEntries":
 		return &AppendEntriesReply{}
+	case "InstallSnapshot":
+		return &InstallSnapshotReply{}
 	}
 	return nil
 }
@@ -250,6 +366,9 @@ func gobCopy(v any) (any, error) {
 		return out, gob.NewDecoder(&b).Decode(out)
 	case *AppendEntriesArgs:
 		out := &AppendEntriesArgs{}
+		return out, gob.NewDecoder(&b).Decode(out)
+	case *InstallSnapshotArgs:
+		out := &InstallSnapshotArgs{}
 		return out, gob.NewDecoder(&b).Decode(out)
 	}
 	return nil, fmt.Errorf("consensus: unknown RPC args %T", v)
@@ -284,6 +403,13 @@ func (s *RaftService) AppendEntries(args *AppendEntriesArgs, reply *AppendEntrie
 	return nil
 }
 
+func (s *RaftService) InstallSnapshot(args *InstallSnapshotArgs, reply *InstallSnapshotReply) error {
+	if !dispatch(s.rf, "InstallSnapshot", args, reply) {
+		return errDead
+	}
+	return nil
+}
+
 // Serve answers Raft RPCs for rf on l until l is closed.
 func Serve(rf *Raft, l net.Listener) {
 	srv := rpc.NewServer()
@@ -296,14 +422,36 @@ func Serve(rf *Raft, l net.Listener) {
 // RPCTransport calls peers over TCP with net/rpc, redialing broken
 // connections and giving each call a deadline.
 type RPCTransport struct {
-	addrs   []string
-	timeout time.Duration
-	mu      sync.Mutex
-	clients map[int]*rpc.Client
+	timeout     time.Duration
+	snapTimeout time.Duration // InstallSnapshot carries a whole database copy
+	mu          sync.Mutex
+	addrs       map[int]string
+	clients     map[int]*rpc.Client
 }
 
+// NewRPCTransport starts with node i at addrs[i]. Servers that join later
+// are added with SetAddr (Raft calls it from configuration entries).
 func NewRPCTransport(addrs []string) *RPCTransport {
-	return &RPCTransport{addrs: addrs, timeout: 200 * time.Millisecond, clients: map[int]*rpc.Client{}}
+	t := &RPCTransport{timeout: 200 * time.Millisecond, snapTimeout: 5 * time.Second,
+		addrs: map[int]string{}, clients: map[int]*rpc.Client{}}
+	for i, a := range addrs {
+		t.addrs[i] = a
+	}
+	return t
+}
+
+// SetAddr sets (or changes) node id's address.
+func (t *RPCTransport) SetAddr(id int, addr string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.addrs[id] == addr {
+		return
+	}
+	t.addrs[id] = addr
+	if c := t.clients[id]; c != nil {
+		c.Close()
+		delete(t.clients, id)
+	}
 }
 
 func (t *RPCTransport) client(to int) (*rpc.Client, error) {
@@ -312,7 +460,11 @@ func (t *RPCTransport) client(to int) (*rpc.Client, error) {
 	if c := t.clients[to]; c != nil {
 		return c, nil
 	}
-	conn, err := net.DialTimeout("tcp", t.addrs[to], t.timeout)
+	addr, ok := t.addrs[to]
+	if !ok {
+		return nil, fmt.Errorf("consensus: no address for node %d", to)
+	}
+	conn, err := net.DialTimeout("tcp", addr, t.timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -340,6 +492,10 @@ func (t *RPCTransport) Call(to int, method string, args, reply any) bool {
 	if err != nil {
 		return false
 	}
+	timeout := t.timeout
+	if method == "InstallSnapshot" {
+		timeout = t.snapTimeout
+	}
 	done := make(chan error, 1)
 	go func() { done <- c.Call("Raft."+method, args, reply) }()
 	select {
@@ -349,7 +505,7 @@ func (t *RPCTransport) Call(to int, method string, args, reply any) bool {
 			return false
 		}
 		return true
-	case <-time.After(t.timeout):
+	case <-time.After(timeout):
 		t.drop(to, c)
 		return false
 	}
