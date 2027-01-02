@@ -98,7 +98,7 @@ func (w *watcher) poll() {
 func (w *watcher) snapshot() []NodeStatus {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return append([]NodeStatus(nil), w.nodes...)
+	return append([]NodeStatus{}, w.nodes...) // [] rather than null in JSON
 }
 
 func (w *watcher) stop() { w.once.Do(func() { close(w.quit) }) }

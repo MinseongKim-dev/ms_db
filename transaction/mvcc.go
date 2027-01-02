@@ -210,14 +210,21 @@ type Stats struct {
 	Committed uint64 `json:"committed"`
 	Aborted   uint64 `json:"aborted"`
 	Syncs     uint64 `json:"syncs"`
+	// Broken is why the manager refuses all work (a failed write or fsync,
+	// see Stop), or "" while it runs.
+	Broken string `json:"broken,omitempty"`
 }
 
 // Stats reports the manager's counters.
 func (m *Manager) Stats() Stats {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return Stats{Active: len(m.active), LastCSN: m.lastCSN, Begun: m.begun,
+	st := Stats{Active: len(m.active), LastCSN: m.lastCSN, Begun: m.begun,
 		Committed: m.commits, Aborted: m.aborts, Syncs: m.syncs}
+	if m.broken != nil {
+		st.Broken = m.broken.Error()
+	}
+	return st
 }
 
 // syncHook, if set (tests only), runs before each group fsync, without mu.

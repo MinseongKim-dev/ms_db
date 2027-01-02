@@ -2,7 +2,7 @@ import * as Tabs from '@radix-ui/react-tabs'
 import { History, ListTree, TriangleAlert } from 'lucide-react'
 import clsx from 'clsx'
 import { useEffect, useRef, useState } from 'react'
-import { runSQL } from '../lib/api'
+import { runQuery } from '../lib/api'
 import type { LogEntry } from '../lib/stream'
 import type { EventKind, SQLResult } from '../lib/types'
 
@@ -92,7 +92,7 @@ function TimeTravel({ lastCSN }: { lastCSN: number }) {
     if (at < 1) return
     let cancelled = false
     const t = window.setTimeout(() => {
-      runSQL(`${query} AS OF ${at}`)
+      runQuery(`${query} AS OF ${at}`)
         .then((r) => !cancelled && setRes(r))
         .catch((e) => !cancelled && setRes({ error: (e as Error).message, rowsAffected: 0, inTxn: false }))
     }, 120)

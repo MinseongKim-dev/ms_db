@@ -46,6 +46,18 @@ func NewServer(e *Engine, h *Hub) http.Handler {
 		writeJSON(w, e.SQL(req.SQL))
 	})
 
+	// Read-only SELECT outside the console session (time travel).
+	mux.HandleFunc("POST /api/query", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			SQL string `json:"sql"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, e.Query(req.SQL))
+	})
+
 	mux.HandleFunc("POST /api/checkpoint", func(w http.ResponseWriter, r *http.Request) {
 		if err := e.Checkpoint(); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

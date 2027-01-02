@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
-import { describe, runCommand } from './lib/api'
+import { describe, outcome, runCommand } from './lib/api'
 import { useStudio } from './lib/stream'
 import type { Command } from './lib/types'
 import { BottomDock } from './zones/BottomDock'
 import { BufferGrid } from './zones/BufferGrid'
 import { Console } from './zones/Console'
+import { EngineBanner } from './zones/EngineBanner'
 import { EnginePanel } from './zones/EnginePanel'
 import { LeftRail } from './zones/LeftRail'
 import { TopRibbon } from './zones/TopRibbon'
@@ -18,12 +19,19 @@ export function App() {
 
   const run = useCallback(async (c: Command) => {
     try {
-      const n = await runCommand(c)
-      setLastResult(`${describe(c)} → ${n} applied`)
+      const r = await runCommand(c)
+      setLastResult(outcome(c, r))
     } catch (e) {
       setLastResult(`${describe(c)} failed: ${(e as Error).message}`)
     }
   }, [])
+
+  // A stopped or closed engine refuses every write: churning on would only
+  // pile up errors, so the switch turns itself off.
+  const running = s.state?.engine.state === 'running'
+  useEffect(() => {
+    if (s.state && !running) setAuto(false)
+  }, [s.state, running])
 
   // Random churn: a steady mix of inserts and deletes from the browser.
   useEffect(() => {
@@ -41,6 +49,7 @@ export function App() {
       <ZoneBoundary name="Ribbon">
         <TopRibbon conn={s.conn} state={s.state} history={s.history} />
       </ZoneBoundary>
+      <EngineBanner state={s.state} frameError={s.frameError} run={run} />
       <div className="flex min-h-0 flex-1">
         <ZoneBoundary name="Objects">
           <LeftRail state={s.state} run={run} auto={auto} setAuto={setAuto} />
