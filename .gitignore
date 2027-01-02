@@ -38,3 +38,5 @@ bin/
 web/test-results/
 web/playwright-report/
 web/*.tsbuildinfo
+web/dist/
+web/public/replay.json

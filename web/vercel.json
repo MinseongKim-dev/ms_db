@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "installCommand": "pnpm install --frozen-lockfile",
+  "buildCommand": "mkdir -p public && cp demo/replay.json public/replay.json && VITE_REPLAY=1 pnpm exec tsc -b && VITE_REPLAY=1 pnpm exec vite build --outDir dist",
+  "outputDirectory": "dist",
+  "headers": [
+    { "source": "/replay.json", "headers": [{ "key": "Cache-Control", "value": "public, max-age=3600" }] }
+  ]
+}
