@@ -1,13 +1,23 @@
-import type { Command, SQLResult } from './types'
+import type { Command, CommandResult, SQLResult } from './types'
 
-export async function runCommand(c: Command): Promise<number> {
+export async function runCommand(c: Command): Promise<CommandResult> {
   const res = await fetch('/api/workload', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(c),
   })
   if (!res.ok) throw new Error(await res.text())
-  return ((await res.json()) as { applied: number }).applied
+  return (await res.json()) as CommandResult
+}
+
+/** One line on what a command did, for the console status. */
+export function outcome(c: Command, r: CommandResult): string {
+  if (c.op === 'reopen' && r.recovery) {
+    const x = r.recovery
+    const rec = `recovery read ${x.Records} log records, redid ${x.Redone}, rolled back ${x.Losers?.length ?? 0} transactions`
+    return r.closeError ? `reopen → close failed first (${r.closeError}); ${rec}` : `reopen → ${rec}`
+  }
+  return `${describe(c)} → ${r.applied} applied`
 }
 
 /** Parses console input such as "insert 1..200", "insert random 50",
@@ -21,6 +31,7 @@ export function parseCommand(input: string): Command | null {
   m = s.match(/^delete random (\d+)$/)
   if (m) return { op: 'delete_random', count: +m[1] }
   if (s === 'reset') return { op: 'reset' }
+  if (s === 'reopen') return { op: 'reopen' }
   return null
 }
 
@@ -30,11 +41,24 @@ export function describe(c: Command): string {
     case 'insert_random': return `insert random ${c.count}`
     case 'delete_random': return `delete random ${c.count}`
     case 'reset': return 'reset'
+    case 'reopen': return 'reopen'
   }
 }
 
 export async function runSQL(sql: string): Promise<SQLResult> {
   const res = await fetch('/api/sql', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sql }),
+  })
+  if (!res.ok) throw new Error(await res.text())
+  return (await res.json()) as SQLResult
+}
+
+/** A read-only SELECT (AS OF allowed) outside the console's session, so it
+ *  never runs inside or aborts a transaction the user opened there. */
+export async function runQuery(sql: string): Promise<SQLResult> {
+  const res = await fetch('/api/query', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sql }),

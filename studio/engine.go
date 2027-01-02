@@ -22,9 +22,11 @@ import (
 
 	"github.com/MinseongKim-dev/ms_db/engine"
 	"github.com/MinseongKim-dev/ms_db/execution"
+	"github.com/MinseongKim-dev/ms_db/recovery"
 	"github.com/MinseongKim-dev/ms_db/storage"
 	"github.com/MinseongKim-dev/ms_db/telemetry"
 	"github.com/MinseongKim-dev/ms_db/transaction"
+	"github.com/MinseongKim-dev/ms_db/vfs"
 )
 
 // Config sizes the Studio's database. Small pools and fanouts make eviction
@@ -38,19 +40,26 @@ type Config struct {
 	BusBuffer   int
 	MaxNodes    int      // cap on nodes per tree snapshot (0 = 512)
 	Watch       []string // base URLs of cluster nodes to poll (/status)
+	FS          vfs.FS   // table files and logs; nil is the real file system (tests inject faults)
 }
 
 // Command is one workload request from the UI.
 type Command struct {
-	Op    string `json:"op"` // insert_range | insert_random | delete_random | reset
+	Op    string `json:"op"` // insert_range | insert_random | delete_random | reset | reopen
 	From  int64  `json:"from,omitempty"`
 	To    int64  `json:"to,omitempty"`
 	Count int    `json:"count,omitempty"`
 }
 
-// Result reports how many rows a command actually changed.
+// Result reports how many rows a command actually changed, and for reopen
+// what recovery did.
 type Result struct {
-	Applied int `json:"applied"`
+	Applied  int              `json:"applied"`
+	Recovery *recovery.Report `json:"recovery,omitempty"`
+	// CloseError is what Close reported before a reopen. Expected on a
+	// stopped engine (it cannot flush through the failed file); on a
+	// running one it means the clean close failed and recovery did the rest.
+	CloseError string `json:"closeError,omitempty"`
 }
 
 // Stats are counters the UI shows in its ribbon.
@@ -67,8 +76,21 @@ type TableInfo struct {
 	Indexes []string `json:"indexes"`
 }
 
+// Status says whether the Studio's database can take work.
+//   - running: it can.
+//   - stopped: a write or fsync of a durable file failed, so the engine
+//     refuses every commit until it is reopened (reopen runs recovery from
+//     what really reached the disk). Error says which write failed.
+//   - closed: there is no open database (a reopen failed, or the Studio is
+//     shutting down). Error says why.
+type Status struct {
+	State string `json:"state"`
+	Error string `json:"error,omitempty"`
+}
+
 // State is everything a client needs to draw the Studio from scratch.
 type State struct {
+	Engine  Status               `json:"engine"`
 	Pool    []storage.FrameInfo  `json:"pool"` // the demo_k index's buffer pool
 	Heap    []storage.FrameInfo  `json:"heap"` // the demo table's buffer pool
 	Tree    storage.TreeSnapshot `json:"tree"`
@@ -95,12 +117,15 @@ type Engine struct {
 	watch *watcher
 
 	mu   sync.Mutex
-	db   *engine.DB
+	db   *engine.DB // nil while closed; never holds a closed DB
 	sess *execution.Session
-	rng  *rand.Rand
-	keys []int64       // visible keys of demo, for random deletes
-	pos  map[int64]int // key -> index in keys
-	ops  uint64
+	// openErr is why db is nil: the last reopen or reset could not open the
+	// database again.
+	openErr error
+	rng     *rand.Rand
+	keys    []int64       // visible keys of demo, for random deletes
+	pos     map[int64]int // key -> index in keys
+	ops     uint64
 }
 
 // NewEngine opens (or creates) the database in cfg.Dir with telemetry on.
@@ -129,7 +154,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 // open opens the database and makes sure the demo table and index exist.
 // Callers hold mu (or own e exclusively).
 func (e *Engine) open() error {
-	db, err := engine.Open(e.cfg.Dir, &execution.Options{PoolSize: e.cfg.PoolSize, IndexFanout: e.cfg.LeafMax})
+	db, err := engine.Open(e.cfg.Dir, &execution.Options{PoolSize: e.cfg.PoolSize, IndexFanout: e.cfg.LeafMax, FS: e.cfg.FS})
 	if err != nil {
 		return err
 	}
@@ -182,9 +207,27 @@ func (e *Engine) Close() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.db != nil {
-		e.db.Close()
-		e.db = nil
+		e.closeDB()
 	}
+	e.openErr = errors.New("studio: closed")
+}
+
+// closeDB closes the database and forgets it first, so that a failed Close
+// (expected once the engine has stopped on a failed write) never leaves a
+// closed DB behind to be used or closed again. Callers hold mu and know
+// e.db != nil.
+func (e *Engine) closeDB() error {
+	db := e.db
+	e.db, e.sess = nil, nil
+	return db.Close()
+}
+
+// closedErr says why there is no database. Callers hold mu.
+func (e *Engine) closedErr() error {
+	if e.openErr != nil {
+		return e.openErr
+	}
+	return errors.New("studio: closed")
 }
 
 // Apply runs one workload command as SQL on demo, one short transaction
@@ -255,7 +298,20 @@ func (e *Engine) Apply(c Command) (Result, error) {
 			r.Applied++
 		}
 	case "reset":
-		_, err := e.locked(func() (int, error) { return 0, e.reset() })
+		e.mu.Lock()
+		err := e.reset()
+		e.mu.Unlock()
+		if err != nil {
+			return r, err
+		}
+	case "reopen":
+		e.mu.Lock()
+		rep, cerr, err := e.reopen()
+		e.mu.Unlock()
+		r.Recovery = rep
+		if cerr != nil {
+			r.CloseError = cerr.Error()
+		}
 		if err != nil {
 			return r, err
 		}
@@ -269,7 +325,7 @@ func (e *Engine) locked(op func() (int, error)) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.db == nil {
-		return 0, errors.New("studio: closed")
+		return 0, e.closedErr()
 	}
 	return op()
 }
@@ -305,15 +361,30 @@ func (e *Engine) forget(k int64) {
 	delete(e.pos, k)
 }
 
-// reset wipes Studio's scratch database and starts over. Callers hold mu.
+// reset wipes Studio's scratch database and starts over. It also works on
+// a stopped or closed engine: whatever Close could not flush is wiped
+// anyway. Callers hold mu.
 func (e *Engine) reset() error {
 	if !e.cfg.Scratch {
-		return errors.New("studio: reset only wipes Studio's own scratch database (started without --data)")
+		return errors.New("studio: reset only wipes Studio's own scratch database (started without --data); use reopen to recover it")
 	}
-	if err := e.db.Close(); err != nil {
-		return err
+	if e.db != nil {
+		e.closeDB() // its error does not matter: the files are deleted next
 	}
-	e.db = nil
+	if err := e.wipe(); err != nil {
+		e.openErr = fmt.Errorf("studio: reset: %w", err)
+		return e.openErr
+	}
+	e.ops = 0
+	if err := e.open(); err != nil {
+		e.openErr = fmt.Errorf("studio: reset: %w", err)
+		return e.openErr
+	}
+	e.openErr = nil
+	return nil
+}
+
+func (e *Engine) wipe() error {
 	entries, err := os.ReadDir(e.cfg.Dir)
 	if err != nil {
 		return err
@@ -323,8 +394,29 @@ func (e *Engine) reset() error {
 			return err
 		}
 	}
-	e.ops = 0
-	return e.open()
+	return nil
+}
+
+// reopen closes the database and opens it again, which runs ARIES
+// recovery exactly as a process restart would. It is the way back from a
+// stopped engine: after a failed write or fsync nobody knows what reached
+// the disk, so only recovery from what is really there can go on safely.
+// Close fails on a stopped engine (it cannot flush through the failed
+// file); that is expected and the data it could not write is what
+// recovery redoes from the log. The close error is returned (closeErr)
+// rather than stopping the reopen, so that a failed clean close on a
+// running engine is shown, not hidden. A console transaction still open is
+// lost, as in a crash. Callers hold mu.
+func (e *Engine) reopen() (rep *recovery.Report, closeErr, err error) {
+	if e.db != nil {
+		closeErr = e.closeDB()
+	}
+	if err := e.open(); err != nil {
+		e.openErr = fmt.Errorf("studio: reopen: %w", err)
+		return nil, closeErr, e.openErr
+	}
+	e.openErr = nil
+	return e.db.Recovery, closeErr, nil
 }
 
 // SQLResult is the console's answer to one statement.
@@ -348,7 +440,7 @@ func (e *Engine) SQL(q string) SQLResult {
 	defer e.mu.Unlock()
 	var out SQLResult
 	if e.db == nil {
-		out.Error = "studio: closed"
+		out.Error = e.closedErr().Error()
 		return out
 	}
 	if plan, err := e.db.AccessPath(q); err == nil {
@@ -360,6 +452,18 @@ func (e *Engine) SQL(q string) SQLResult {
 		out.Error = err.Error()
 		return out
 	}
+	out.fill(res)
+	if res.RowsAffected > 0 || len(res.Columns) == 0 {
+		e.ops += uint64(res.RowsAffected)
+		if err := e.reloadKeys(); err != nil {
+			out.Error = err.Error()
+		}
+	}
+	return out
+}
+
+// fill copies a statement's result, capped at maxRows rows.
+func (out *SQLResult) fill(res *execution.Result) {
 	out.Columns, out.RowsAffected, out.CommitCSN = res.Columns, res.RowsAffected, uint64(res.CommitCSN)
 	for i, row := range res.Rows {
 		if i == maxRows {
@@ -371,12 +475,26 @@ func (e *Engine) SQL(q string) SQLResult {
 		}
 		out.Rows = append(out.Rows, cells)
 	}
-	if res.RowsAffected > 0 || len(res.Columns) == 0 {
-		e.ops += uint64(res.RowsAffected)
-		if err := e.reloadKeys(); err != nil {
-			out.Error = err.Error()
-		}
+}
+
+// Query runs one read-only SELECT (AS OF allowed) outside the console's
+// session, so a panel that reads in the background (time travel) never
+// runs inside, or aborts, a transaction the user opened in the console.
+func (e *Engine) Query(q string) SQLResult {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := SQLResult{}
+	if e.db == nil {
+		out.Error = e.closedErr().Error()
+		return out
 	}
+	out.InTxn = e.sess.InTxn()
+	res, err := e.db.Query(q)
+	if err != nil {
+		out.Error = err.Error()
+		return out
+	}
+	out.fill(res)
 	return out
 }
 
@@ -385,17 +503,26 @@ func (e *Engine) Checkpoint() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.db == nil {
-		return errors.New("studio: closed")
+		return e.closedErr()
 	}
 	return e.db.Checkpoint()
 }
 
 // State returns a snapshot of the index tree, the pools and the counters.
+// With no open database it still succeeds, with empty panels and Engine
+// saying why, so browsers keep receiving frames and can show it.
 func (e *Engine) State() (State, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.db == nil {
-		return State{}, errors.New("studio: closed")
+		return State{
+			Engine: Status{State: "closed", Error: e.closedErr().Error()},
+			Pool:   []storage.FrameInfo{}, Heap: []storage.FrameInfo{},
+			Tree:    storage.TreeSnapshot{Root: storage.InvalidPageID, Nodes: []storage.NodeInfo{}},
+			Stats:   Stats{Ops: e.ops, Dropped: e.bus.Dropped()},
+			Tables:  []TableInfo{},
+			Cluster: e.watch.snapshot(),
+		}, nil
 	}
 	ix, ok := e.db.Catalog().Index(demoIndex)
 	if !ok {
@@ -419,6 +546,10 @@ func (e *Engine) State() (State, error) {
 		Cluster: e.watch.snapshot(),
 		InTxn:   e.sess.InTxn(),
 	}
+	st.Engine = Status{State: "running"}
+	if st.Txn.Broken != "" {
+		st.Engine = Status{State: "stopped", Error: st.Txn.Broken}
+	}
 	if ti, err := e.db.Catalog().Table(demoTable); err == nil {
 		st.Heap = ti.Pool().Snapshot()
 	}
@@ -429,8 +560,8 @@ func (e *Engine) State() (State, error) {
 	for _, name := range e.db.Catalog().Tables() {
 		st.Tables = append(st.Tables, TableInfo{Name: name, Indexes: append([]string{}, byTable[name]...)})
 	}
-	if st.Cluster == nil {
-		st.Cluster = []NodeStatus{}
+	if st.Tables == nil {
+		st.Tables = []TableInfo{}
 	}
 	return st, nil
 }

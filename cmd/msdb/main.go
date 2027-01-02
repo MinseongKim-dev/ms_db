@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/MinseongKim-dev/ms_db/studio"
@@ -76,7 +77,9 @@ func main() {
 	}
 	defer eng.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// SIGTERM too (kill, systemd): otherwise the deferred Close and the
+	// scratch directory's removal never run.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	hub := studio.NewHub(eng, 100*time.Millisecond)
 	go hub.Run(ctx)

@@ -11,6 +11,7 @@ const suggestions: Command[] = [
   { op: 'delete_random', count: 50 },
   { op: 'delete_random', count: 500 },
   { op: 'reset' },
+  { op: 'reopen' },
 ]
 
 const sqlSamples = [

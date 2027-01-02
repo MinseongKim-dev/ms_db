@@ -37,6 +37,8 @@ export interface TxnStats {
   committed: number
   aborted: number
   syncs: number
+  /** Why the engine refuses all commits (a failed write or fsync). */
+  broken?: string
 }
 export interface WALStats {
   bytes: number
@@ -63,7 +65,14 @@ export interface NodeStatus {
   appliedIndex: number
   error?: string
 }
+/** running: takes work. stopped: a write or fsync failed, every commit is
+ *  refused until reopen (which runs recovery). closed: no open database. */
+export interface EngineStatus {
+  state: 'running' | 'stopped' | 'closed'
+  error?: string
+}
 export interface State {
+  engine: EngineStatus
   pool: FrameInfo[] // demo_k index pool
   heap: FrameInfo[] // demo table pool
   tree: TreeSnapshot
@@ -99,9 +108,25 @@ export interface Frame {
   events: EngineEvent[]
   dropped: number
   state?: State
+  /** The server could not read the engine's state for this frame. */
+  error?: string
 }
 export type Command =
   | { op: 'insert_range'; from: number; to: number }
   | { op: 'insert_random'; count: number }
   | { op: 'delete_random'; count: number }
   | { op: 'reset' }
+  | { op: 'reopen' }
+export interface RecoveryReport {
+  Records: number
+  Redone: number
+  Losers: number[] | null
+  CLRs: number
+  Images: number
+}
+export interface CommandResult {
+  applied: number
+  recovery?: RecoveryReport
+  /** What Close reported before a reopen (expected on a stopped engine). */
+  closeError?: string
+}

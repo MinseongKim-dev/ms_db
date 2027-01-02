@@ -66,6 +66,8 @@ test('no uncaught page errors while the engine churns', async ({ page }) => {
   await page.getByText('Random churn').click()
   expect(errors).toEqual([])
   await expect(page.getByTestId('zone-error')).toHaveCount(0)
+  // The stopped-engine banner appears only when the engine refuses work.
+  await expect(page.getByTestId('engine-banner')).toHaveCount(0)
 })
 
 test('SQL console runs real SQL in a session and shows the access path', async ({ page }) => {

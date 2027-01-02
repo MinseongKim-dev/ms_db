@@ -29,6 +29,7 @@ type Frame struct {
 	Events  []Event        `json:"events"`  // the most recent of them, oldest first
 	Dropped uint64         `json:"dropped"` // cumulative events the bus dropped
 	State   *State         `json:"state,omitempty"`
+	Error   string         `json:"error,omitempty"` // the state could not be read; State is nil
 }
 
 // Hub is the single consumer of the engine's telemetry bus. It batches events
@@ -122,20 +123,19 @@ func (h *Hub) build(recent []Event, counts map[string]int) ([]byte, error) {
 	if len(recent) > maxFrameEvents {
 		recent = recent[len(recent)-maxFrameEvents:]
 	}
-	st, err := h.eng.State()
-	if err != nil {
-		return nil, err
-	}
 	if recent == nil {
 		recent = []Event{}
 	}
-	return json.Marshal(Frame{
-		Frame:   h.frames.Add(1),
-		Counts:  counts,
-		Events:  recent,
-		Dropped: h.eng.Bus().Dropped(),
-		State:   &st,
-	})
+	f := Frame{Counts: counts, Events: recent, Dropped: h.eng.Bus().Dropped()}
+	// A state that cannot be read still makes a frame: a browser that got
+	// nothing would keep showing the last good state as if it were live.
+	if st, err := h.eng.State(); err != nil {
+		f.Error = err.Error()
+	} else {
+		f.State = &st
+	}
+	f.Frame = h.frames.Add(1)
+	return json.Marshal(f)
 }
 
 func (h *Hub) broadcast(b []byte) {

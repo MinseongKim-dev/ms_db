@@ -69,7 +69,7 @@ export function EnginePanel({ state }: { state: State | null }) {
           <Row label="checkpoints" value={wal?.checkpoints ?? 0} testId="wal-checkpoints" />
           <button
             onClick={doCheckpoint}
-            disabled={busy}
+            disabled={busy || state?.engine.state !== 'running'}
             data-testid="checkpoint"
             className="mt-2 w-full rounded-md border border-hairline bg-raised px-2 py-1 text-[12px] text-ink-muted hover:border-hairline-strong hover:text-ink disabled:opacity-50"
           >

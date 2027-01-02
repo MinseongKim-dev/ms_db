@@ -41,6 +41,7 @@ export function useStudio() {
   const [activity, setActivity] = useState<Activity>({ structural: new Map(), buffer: new Map() })
   const [paused, setPaused] = useState(false)
   const [queued, setQueued] = useState(0)
+  const [frameError, setFrameError] = useState('')
 
   const pausedRef = useRef(false)
   const queue = useRef<Frame[]>([])
@@ -49,6 +50,7 @@ export function useStudio() {
 
   const apply = useCallback((f: Frame) => {
     if (f.state) setState(f.state)
+    setFrameError(f.error ?? '')
     setFrameNo(f.frame)
 
     // Event log, with a marker wherever the bus had to drop events.
@@ -145,5 +147,5 @@ export function useStudio() {
     if (f) apply(f)
   }, [apply])
 
-  return { conn, state, frameNo, log, history, activity, paused, queued, pause, resume, step }
+  return { conn, state, frameError, frameNo, log, history, activity, paused, queued, pause, resume, step }
 }
