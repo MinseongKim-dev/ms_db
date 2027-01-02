@@ -17,6 +17,15 @@ Glass-Box Studio (`studio/` + `web/`) runs on a real crash-safe database and sho
 - an `AS OF` time-travel slider;
 - with `--watch`, each Raft node's role, term, log and CSN.
 
+### Replay demo
+
+`web/vercel.json` builds the Studio UI as a static site (`VITE_REPLAY=1`) that
+plays `web/demo/replay.json` in a loop: frames recorded from the real Go engine
+during a scripted session (splits, churn, a transaction, a checkpoint, eight
+concurrent writers, an injected fsync failure and fail-stop, then reopen with
+ARIES recovery). Nothing runs in the browser but the player; commands are
+refused. Point a Vercel project's Root Directory at `web/`.
+
 ## Running
 
 ```bash
